@@ -43,3 +43,25 @@ jobs:
           -o /tmp/hello_c
         /tmp/hello_c
         rm -f /tmp/hello_c
+    - name: Setup Node.js for sample-ts
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: sample-ts/package-lock.json
+    - name: Build and test sample-ts
+      working-directory: sample-ts
+      env:
+        HAMS_LIB_PATH: ${{ github.workspace }}/target/lib/libhams.so
+      run: |
+        npm ci
+        npm test
+    - name: Setup Java 21 for sample-kotlin
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 21
+        cache: maven
+    - name: Build and test sample-kotlin
+      working-directory: sample-kotlin
+      run: mvn -B test -Djna.library.path="${GITHUB_WORKSPACE}/target/lib"

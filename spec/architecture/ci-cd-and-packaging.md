@@ -52,9 +52,9 @@ flowchart TD
 - `ffi-log2` (path dependency outside `[workspace] members`) — Cross-FFI logging bridge generating `ffi-log2.h` via `cbindgen`.
 
 ### Autotools & Polyglot Samples (`configure.ac`, `Makefile.am`, `buildFromClean.sh`)
-- `sample-c/` — C consumer compiling against generated `hams.h` and `ffi-log2.h`.
-- `sample-ts/` — Node.js / TypeScript consumer using `ffi-napi` and `ref-napi`.
-- `sample-kotlin/` — Kotlin / JVM Maven project using JNA / JNI native loading.
+- `sample-c/` — C11 consumer compiling against generated `hams.h` and `ffi-log2.h`, with live POSIX HTTP probe & Prometheus verification.
+- `sample-ts/` — Node.js 22 / TypeScript 5 consumer using `koffi` with `node:test` integration tests against live HaMS HTTP endpoints.
+- `sample-kotlin/` — Kotlin 2.x / JDK 21 Maven project using JNA with JUnit integration tests covering `ffi-log2` logging, Java interop, Prometheus callbacks, and live HTTP probes.
 - `Makefile.am` also provides developer helper targets (`cargo-build`, `cargo-test`, `cargo-fmt`, `cargo-clippy`, `cargo-miri-watch`, `cargo-coverage`, `cargo-criterion`, `docker`, `dockerx`).
 
 ---
@@ -72,7 +72,10 @@ The root `Dockerfile` packages the compiled Linux shared object for downstream m
 
 ## 3. GitHub Actions Workflows (`.github/workflows/`)
 
-- **`rust.yml`**: Runs on `pull_request` to `main` on `ubuntu-latest`. Caches `**/target`, builds `hams` and stages `target/lib/libhams.so`, runs `cargo build --verbose` and `cargo test --verbose`, and compiles and executes `sample-c/hello.c` (`gcc -std=c11 -Wall -Wextra -Werror`) against generated `hams.h` / `ffi-log2.h` and `target/lib/libhams.so` as a C-ABI smoke check.
+- **`rust.yml`**: Runs on `pull_request` to `main` on `ubuntu-latest`. Caches `**/target`, builds `hams` and stages `target/lib/libhams.so`, runs `cargo build --verbose` and `cargo test --verbose`, and runs end-to-end polyglot integration tests against `target/lib/libhams.so` across:
+  - **C (`sample-c`)**: Compiles `sample-c/hello.c` (`gcc -std=c11 -Wall -Wextra -Werror`) against generated `hams.h` / `ffi-log2.h` and executes live HTTP/probe/Prometheus assertions.
+  - **TypeScript (`sample-ts`)**: Installs dependencies (`npm ci`) on Node.js 22 and runs `npm test` (`tsc` + `node --test`) via `koffi`.
+  - **Kotlin / JVM (`sample-kotlin`)**: Runs `mvn -B test` on Temurin JDK 21 via JNA.
 - **`docker-publish.yml`**: Runs on `push` and `pull_request` to `main`.
   - Uses `dorny/paths-filter@v3` watching `hams/**`, `hamsrs/**`, `ffi-log2/**`, `Dockerfile`, and `.github/workflows/docker-publish.yml`.
   - Builds natively on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) with GitHub Actions Buildx cache (`type=gha`).
@@ -93,5 +96,5 @@ Provides a starter application chart demonstrating how a Kubernetes workload int
 ## 5. Known Packaging & CI Gaps to Track via Future Specs
 
 1. **Helm probe path alignment** *(resolved in [Spec 04](../specs/04-helm-probe-paths-and-polyglot-samples-spec.md))*: `helm/hams-sample` now defaults `health.prefix` to `/hams` and configures `startupProbe`, `livenessProbe`, `readinessProbe`, and `preStop` against `/hams/{startup,alive,ready,shutdown}`.
-2. **CI quality gates**: `.github/workflows/rust.yml` now compiles and executes `sample-c` ([Spec 04](../specs/04-helm-probe-paths-and-polyglot-samples-spec.md)), but does not yet run `cargo fmt --check`, `cargo clippy`, `helm lint helm/hams-sample`, Miri checks, or Node.js/Kotlin sample smoke builds.
+2. **Polyglot CI verification** *(resolved in [Spec 05](../specs/05-polyglot-sample-modernization-and-ci-tests-spec.md))*: `.github/workflows/rust.yml` now executes live end-to-end integration tests for `sample-c`, `sample-ts` (Node 22 + `koffi`), and `sample-kotlin` (JDK 21 + JNA) on every pull request. Remaining CI gates to consider: `cargo fmt --check`, `cargo clippy`, `helm lint helm/hams-sample`, and Miri checks.
 3. **Crate & header release automation**: Versioned publishing of `hams`, `hamsrs`, and `ffi-log2` (plus downloadable `libhams` + `hams.h` release archives) is not yet automated.
