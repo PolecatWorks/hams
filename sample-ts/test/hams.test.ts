@@ -30,6 +30,11 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
     const kick = new KickProbe('ts_kick', 5000);
     let customHealthy = true;
     const custom = new CustomProbe('ts_custom', () => customHealthy);
+    let readyCalls = 0;
+    const cachedCustom = new CustomProbe('ts_cached', () => {
+        readyCalls += 1;
+        return true;
+    });
 
     try {
         assert.equal(hams.boundPort(), null);
@@ -44,9 +49,11 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
         hams.insertStartup(manual.boxed());
         hams.insertAlive(kick.boxed());
         hams.insertAlive(custom.boxed());
+        hams.insertReadyWithOptions(cachedCustom.boxed(), 2000, 500);
 
-        // Free handle early while registered in HaMS; JS callback remains pinned until after hams.free()
+        // Free handles early while registered in HaMS; JS callbacks remain pinned until after hams.free()
         custom.freeHandle();
+        cachedCustom.freeHandle();
 
         kick.kick();
         await hams.start();
@@ -56,7 +63,7 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
         assert.ok(port !== null && port > 0 && port <= 65535);
         const baseUrl = `http://127.0.0.1:${port}`;
 
-        // /hams/alive & /hams/alive_verbose -> 200 immediately and include custom probe
+        // /hams/alive & /hams/alive_verbose -> 200 immediately and include custom probe latency
         const aliveOk = await fetch(`${baseUrl}/hams/alive`);
         assert.equal(aliveOk.status, 200);
         const aliveJson = (await aliveOk.json()) as { valid: boolean };
@@ -66,16 +73,62 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
         assert.equal(aliveVerbose.status, 200);
         const verboseJson = (await aliveVerbose.json()) as {
             valid: boolean;
-            details: Array<{ name: string; valid: boolean }>;
+            details: Array<{ name: string; valid: boolean; duration_ms: number }>;
         };
         assert.ok(
-            verboseJson.details.some((d) => d.name === 'ts_custom' && d.valid === true),
-            `expected ts_custom in verbose details: ${JSON.stringify(verboseJson)}`,
+            verboseJson.details.some(
+                (d) =>
+                    d.name === 'ts_custom' &&
+                    d.valid === true &&
+                    typeof d.duration_ms === 'number' &&
+                    d.duration_ms >= 0,
+            ),
+            `expected ts_custom with numeric duration_ms in verbose details: ${JSON.stringify(verboseJson)}`,
         );
 
-        // /hams/ready & /hams/startup -> 200
+        // /hams/ready_verbose -> first call populates TTL cache (cached: false), second hits (cached: true)
+        const readyV1 = await fetch(`${baseUrl}/hams/ready_verbose`);
+        assert.equal(readyV1.status, 200);
+        const readyJson1 = (await readyV1.json()) as {
+            valid: boolean;
+            details: Array<{ name: string; valid: boolean; cached?: boolean }>;
+        };
+        const cachedEntry1 = readyJson1.details.find((d) => d.name === 'ts_cached');
+        assert.ok(
+            cachedEntry1 && cachedEntry1.cached === false,
+            `expected initial ts_cached miss (cached: false): ${JSON.stringify(readyJson1)}`,
+        );
+
+        const readyV2 = await fetch(`${baseUrl}/hams/ready_verbose`);
+        assert.equal(readyV2.status, 200);
+        const readyJson2 = (await readyV2.json()) as {
+            valid: boolean;
+            details: Array<{ name: string; valid: boolean; cached?: boolean }>;
+        };
+        const cachedEntry2 = readyJson2.details.find((d) => d.name === 'ts_cached');
+        assert.ok(
+            cachedEntry2 && cachedEntry2.cached === true,
+            `expected subsequent ts_cached hit (cached: true): ${JSON.stringify(readyJson2)}`,
+        );
+
         const readyOk = await fetch(`${baseUrl}/hams/ready`);
         assert.equal(readyOk.status, 200);
+        assert.equal(readyCalls, 1);
+
+        // /hams/metrics exposes valid built-in Prometheus series
+        const metricsResp = await fetch(`${baseUrl}/hams/metrics`);
+        assert.equal(metricsResp.status, 200);
+        const metricsBody = await metricsResp.text();
+        assert.ok(metricsBody.includes('hams_draining 0'), metricsBody);
+        assert.ok(
+            metricsBody.includes('hams_probe_status{tier="alive",probe="ts_custom"} 1'),
+            metricsBody,
+        );
+        assert.ok(
+            metricsBody.includes('hams_probe_cache_hits_total{tier="ready",probe="ts_cached"} 2'),
+            metricsBody,
+        );
+
         const startupOk = await fetch(`${baseUrl}/hams/startup`);
         assert.equal(startupOk.status, 200);
 
@@ -118,6 +171,7 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
         manual.free();
         await hams.free();
         custom.free();
+        cachedCustom.free();
     }
 
     // Verify ffi-log2 forwarded logs from both main thread and background Tokio thread

@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 use config::HamsConfig;
+pub use config::ProbeOptions;
 use libc::c_void;
 use log::{error, info};
 use tokio_util::sync::CancellationToken;
@@ -293,11 +294,23 @@ impl Hams {
     /// hams.alive_insert(probe);
     /// ```
     pub fn alive_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
+        self.alive_insert_with_options(probe, ProbeOptions::default())
+    }
+
+    /// Insert a probe into the alive checks with optional per-probe timeout and TTL caching.
+    pub fn alive_insert_with_options<T: Probe>(
+        &self,
+        probe: T,
+        options: ProbeOptions,
+    ) -> Result<(), HamsError> {
         let probe_c = probe.boxed()?.into_raw();
+        let (timeout_ms, cache_ttl_ms) = options.into_millis_pair();
 
         // SAFETY: `self.c` is a valid pointer. `probe_c` is transferred to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
-        let retval = unsafe { ffi::hams_alive_insert(self.c, probe_c) };
+        let retval = unsafe {
+            ffi::hams_alive_insert_with_options(self.c, probe_c, timeout_ms, cache_ttl_ms)
+        };
 
         if retval != FFIEnum::Success as i32 {
             return Err(last_ffi_error("Failed to insert probe into alive checks"));
@@ -334,11 +347,23 @@ impl Hams {
     /// hams.ready_insert(probe);
     /// ```
     pub fn ready_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
+        self.ready_insert_with_options(probe, ProbeOptions::default())
+    }
+
+    /// Insert a probe into the ready checks with optional per-probe timeout and TTL caching.
+    pub fn ready_insert_with_options<T: Probe>(
+        &self,
+        probe: T,
+        options: ProbeOptions,
+    ) -> Result<(), HamsError> {
         let probe_c = probe.boxed()?.into_raw();
+        let (timeout_ms, cache_ttl_ms) = options.into_millis_pair();
 
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
-        let retval = unsafe { ffi::hams_ready_insert(self.c, probe_c) };
+        let retval = unsafe {
+            ffi::hams_ready_insert_with_options(self.c, probe_c, timeout_ms, cache_ttl_ms)
+        };
 
         if retval != FFIEnum::Success as i32 {
             return Err(last_ffi_error("Failed to insert probe into ready checks"));
@@ -419,11 +444,23 @@ impl Hams {
     /// hams.startup_insert(probe);
     /// ```
     pub fn startup_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
+        self.startup_insert_with_options(probe, ProbeOptions::default())
+    }
+
+    /// Insert a probe into the startup checks with optional per-probe timeout and TTL caching.
+    pub fn startup_insert_with_options<T: Probe>(
+        &self,
+        probe: T,
+        options: ProbeOptions,
+    ) -> Result<(), HamsError> {
         let probe_c = probe.boxed()?.into_raw();
+        let (timeout_ms, cache_ttl_ms) = options.into_millis_pair();
 
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
-        let retval = unsafe { ffi::hams_startup_insert(self.c, probe_c) };
+        let retval = unsafe {
+            ffi::hams_startup_insert_with_options(self.c, probe_c, timeout_ms, cache_ttl_ms)
+        };
 
         if retval != FFIEnum::Success as i32 {
             return Err(last_ffi_error("Failed to insert probe into startup checks"));
@@ -699,7 +736,7 @@ mod tests {
 
         let resp3 = scrape_metrics();
         assert!(
-            resp3.contains("No metrics registered"),
+            resp3.contains("hams_draining 0") && !resp3.contains("second_metric"),
             "Unexpected body after deregister: {resp3}"
         );
 
@@ -838,5 +875,92 @@ mod tests {
             "expected FfiError on bind conflict, got: {err:?}"
         );
         assert_eq!(hams_fail.bound_port().unwrap(), None);
+    }
+
+    #[test]
+    fn test_probe_options_timeout_cache_and_metrics_end_to_end() {
+        use crate::probes::ProbeCustom;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let config = config::HamsConfig {
+            address: "127.0.0.1:0".parse().unwrap(),
+            name: "hamsrs_opts_test".to_string(),
+            version: "0.1.0".to_string(),
+        };
+        let hams = Hams::new(CancellationToken::new(), &config).unwrap();
+
+        let ready_calls = Arc::new(AtomicUsize::new(0));
+        let ready_calls_cb = ready_calls.clone();
+        let ready_probe = ProbeCustom::new("rs_cached", move || {
+            ready_calls_cb.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+
+        let slow_probe = ProbeCustom::new("rs_slow", || {
+            std::thread::sleep(Duration::from_millis(120));
+            true
+        })
+        .unwrap();
+
+        hams.ready_insert_with_options(
+            ready_probe,
+            ProbeOptions::new().with_cache_ttl(Duration::from_millis(250)),
+        )
+        .unwrap();
+        hams.alive_insert_with_options(
+            slow_probe,
+            ProbeOptions::new().with_timeout(Duration::from_millis(25)),
+        )
+        .unwrap();
+
+        hams.start().unwrap();
+        let port = hams.bound_port().unwrap().unwrap();
+
+        let http_get = |path: &str| -> String {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            buf
+        };
+
+        let r1 = http_get("/hams/ready_verbose");
+        assert!(r1.contains("200 OK"), "{r1}");
+        assert!(r1.contains("\"cached\":false"), "{r1}");
+        assert!(r1.contains("\"duration_ms\""), "{r1}");
+
+        let r2 = http_get("/hams/ready_verbose");
+        assert!(r2.contains("200 OK"), "{r2}");
+        assert!(r2.contains("\"cached\":true"), "{r2}");
+        assert_eq!(ready_calls.load(Ordering::SeqCst), 1);
+
+        let a1 = http_get("/hams/alive_verbose");
+        assert!(a1.contains("503 Service Unavailable"), "{a1}");
+        assert!(a1.contains("timed out after 25ms"), "{a1}");
+
+        let metrics = http_get("/hams/metrics");
+        assert!(metrics.contains("200 OK"), "{metrics}");
+        assert!(
+            metrics.contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"rs_cached\"} 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains(
+                "hams_probe_checks_total{tier=\"alive\",probe=\"rs_slow\",result=\"timeout\"} 1\n"
+            ),
+            "{metrics}"
+        );
+
+        hams.stop().unwrap();
     }
 }

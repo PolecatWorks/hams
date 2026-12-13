@@ -24,3 +24,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 *   [05. Polyglot Sample Modernization & Automated CI Integration Tests (C, TypeScript, Kotlin)](./05-polyglot-sample-modernization-and-ci-tests-spec.md) - `complete`
 *   [06. Graceful Traffic-Drain State, At-Most-Once Shutdown, & Synchronous Startup Bind Verification](./06-graceful-drain-and-synchronous-bind-spec.md) - `complete`
 *   [07. Probe Architecture Simplification, Polyglot Custom Probe C-API, Shared Async HTTP Client & Dead-Code Cleanup](./07-probe-architecture-and-custom-probe-capi-spec.md) - `complete`
+*   [08. Probe Observability & Resilience (Timeouts, Single-Flight TTL Caching, Verbose Diagnostics & Built-In Prometheus Metrics)](./08-probe-observability-and-resilience-spec.md) - `complete`

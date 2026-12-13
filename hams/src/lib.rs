@@ -383,6 +383,20 @@ pub unsafe extern "C" fn hams_stop(ptr: *mut Hams) -> i32 {
 /// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_alive_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
+    unsafe { hams_alive_insert_with_options(ptr, probe, 0, 0) }
+}
+
+/// # Safety
+/// Insert a health probe into the alive list of a HaMS object with optional per-probe timeout and TTL cache.
+/// Passing `0` for `timeout_ms` or `cache_ttl_ms` disables that option.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_alive_insert_with_options(
+    ptr: *mut Hams,
+    probe: *mut BoxedHealthProbe,
+    timeout_ms: u64,
+    cache_ttl_ms: u64,
+) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
@@ -392,12 +406,12 @@ pub unsafe extern "C" fn hams_alive_insert(ptr: *mut Hams, probe: *mut BoxedHeal
         let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
         info!("Adding alive probe: {}", probe.name());
 
-        let retval_bool = if AssertUnwindSafe(hams).alive_insert(probe) {
-            1
+        let policy = crate::hams::ProbePolicy::from_millis(timeout_ms, cache_ttl_ms);
+        if AssertUnwindSafe(hams).alive_insert_with_policy(probe, policy) {
+            Ok(1)
         } else {
-            0
-        };
-        Ok(retval_bool)
+            Ok(0)
+        }
     )
 }
 
@@ -428,6 +442,20 @@ pub unsafe extern "C" fn hams_alive_remove(ptr: *mut Hams, probe: *mut BoxedHeal
 /// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_ready_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
+    unsafe { hams_ready_insert_with_options(ptr, probe, 0, 0) }
+}
+
+/// # Safety
+/// Insert a health probe into the ready list of a HaMS object with optional per-probe timeout and TTL cache.
+/// Passing `0` for `timeout_ms` or `cache_ttl_ms` disables that option.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_ready_insert_with_options(
+    ptr: *mut Hams,
+    probe: *mut BoxedHealthProbe,
+    timeout_ms: u64,
+    cache_ttl_ms: u64,
+) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
@@ -437,7 +465,8 @@ pub unsafe extern "C" fn hams_ready_insert(ptr: *mut Hams, probe: *mut BoxedHeal
         let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
         info!("Adding ready probe: {}", probe.name());
 
-        if AssertUnwindSafe(hams).ready_insert(probe) {
+        let policy = crate::hams::ProbePolicy::from_millis(timeout_ms, cache_ttl_ms);
+        if AssertUnwindSafe(hams).ready_insert_with_policy(probe, policy) {
             Ok(1)
         } else {
             Ok(0)
@@ -472,6 +501,20 @@ pub unsafe extern "C" fn hams_ready_remove(ptr: *mut Hams, probe: *mut BoxedHeal
 /// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_startup_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
+    unsafe { hams_startup_insert_with_options(ptr, probe, 0, 0) }
+}
+
+/// # Safety
+/// Insert a health probe into the startup list of a HaMS object with optional per-probe timeout and TTL cache.
+/// Passing `0` for `timeout_ms` or `cache_ttl_ms` disables that option.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_startup_insert_with_options(
+    ptr: *mut Hams,
+    probe: *mut BoxedHealthProbe,
+    timeout_ms: u64,
+    cache_ttl_ms: u64,
+) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
@@ -481,7 +524,8 @@ pub unsafe extern "C" fn hams_startup_insert(ptr: *mut Hams, probe: *mut BoxedHe
         let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
         info!("Adding startup probe: {}", probe.name());
 
-        if AssertUnwindSafe(hams).startup_insert(probe) {
+        let policy = crate::hams::ProbePolicy::from_millis(timeout_ms, cache_ttl_ms);
+        if AssertUnwindSafe(hams).startup_insert_with_policy(probe, policy) {
             Ok(1)
         } else {
             Ok(0)
@@ -1444,5 +1488,60 @@ mod tests {
         assert!(hams_last_error_length() > 0);
         let err = ffi_error_to_result().unwrap_err().to_string();
         assert!(err.contains("Invalid address"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn ffi_insert_with_options_checks_nulls_and_duplicates() {
+        let c_name = std::ffi::CString::new("opts_test").unwrap();
+        let c_ver = std::ffi::CString::new("0.1.0").unwrap();
+        let c_addr = std::ffi::CString::new("127.0.0.1:0").unwrap();
+        let h = unsafe { hams_new(c_name.as_ptr(), c_ver.as_ptr(), c_addr.as_ptr()) };
+        assert!(!h.is_null());
+
+        let p_name = std::ffi::CString::new("p1").unwrap();
+        let manual = unsafe { probe_manual_new(p_name.as_ptr(), true) };
+        assert!(!manual.is_null());
+
+        // Null hams pointer / null probe pointer return 0
+        assert_eq!(
+            unsafe { hams_alive_insert_with_options(ptr::null_mut(), ptr::null_mut(), 10, 20) },
+            0
+        );
+        assert_eq!(
+            unsafe { hams_ready_insert_with_options(h, ptr::null_mut(), 10, 20) },
+            0
+        );
+        assert_eq!(
+            unsafe { hams_startup_insert_with_options(h, ptr::null_mut(), 10, 20) },
+            0
+        );
+
+        assert_eq!(
+            unsafe { hams_alive_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            1
+        );
+        assert_eq!(
+            unsafe { hams_alive_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            0
+        );
+        assert_eq!(
+            unsafe { hams_ready_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            1
+        );
+        assert_eq!(
+            unsafe { hams_ready_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            0
+        );
+        assert_eq!(
+            unsafe { hams_startup_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            1
+        );
+        assert_eq!(
+            unsafe { hams_startup_insert_with_options(h, probe_manual_boxed(manual), 50, 100) },
+            0
+        );
+
+        assert_eq!(unsafe { probe_manual_free(manual) }, 1);
+        assert_eq!(unsafe { hams_free(h) }, 1);
     }
 }

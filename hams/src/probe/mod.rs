@@ -20,24 +20,43 @@ pub mod manual;
 /// This module contains the tcp probe
 pub mod tcp;
 
-/// Detail structure for replies from ready and alive for a single probe
+/// Detail structure for replies from `*_verbose` health endpoints for a single probe
 #[derive(Serialize, PartialEq, Clone)]
 pub struct HealthProbeResult {
-    /// Name of health Reply
+    /// Name of the health probe
     pub name: String,
-    /// Return value of health Reply
+    /// Return value of the health probe (`true` = healthy, `false` = unhealthy)
     pub valid: bool,
+    /// Evaluation duration in milliseconds (`0.0` for cache hits or synthetic entries)
+    pub duration_ms: f64,
+    /// Diagnostic error or timeout message (omitted from JSON when `None`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// `Some(true)` on cache hit or `Some(false)` on cache miss when TTL caching is enabled; omitted otherwise
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached: Option<bool>,
 }
 
 impl fmt::Debug for HealthProbeResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.name, self.valid)
+        match &self.error {
+            Some(err) => write!(
+                f,
+                "{}/{} ({:.3}ms, err={err})",
+                self.name, self.valid, self.duration_ms
+            ),
+            None => write!(
+                f,
+                "{}/{} ({:.3}ms)",
+                self.name, self.valid, self.duration_ms
+            ),
+        }
     }
 }
 
 impl Display for HealthProbeResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.name, self.valid)
+        fmt::Debug::fmt(self, f)
     }
 }
 
@@ -178,9 +197,31 @@ mod tests {
         let hpr = HealthProbeResult {
             name: "test".to_owned(),
             valid: true,
+            duration_ms: 1.25,
+            error: None,
+            cached: None,
         };
         assert_eq!(hpr.name, "test");
         assert!(hpr.valid);
+        assert_eq!(hpr.duration_ms, 1.25);
+
+        let json = serde_json::to_value(&hpr).unwrap();
+        assert_eq!(json["name"], "test");
+        assert_eq!(json["valid"], true);
+        assert_eq!(json["duration_ms"], 1.25);
+        assert!(json.get("error").is_none());
+        assert!(json.get("cached").is_none());
+
+        let hpr_err = HealthProbeResult {
+            name: "db".to_owned(),
+            valid: false,
+            duration_ms: 0.0,
+            error: Some("timed out".to_owned()),
+            cached: Some(true),
+        };
+        let err_json = serde_json::to_value(&hpr_err).unwrap();
+        assert_eq!(err_json["error"], "timed out");
+        assert_eq!(err_json["cached"], true);
     }
 
     #[tokio::test]

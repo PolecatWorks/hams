@@ -8,7 +8,7 @@ pub mod hams;
 pub mod hamserror;
 pub mod probes;
 
-pub use hams::Hams;
+pub use hams::{Hams, ProbeOptions};
 pub use probes::ProbeManual;
 
 /// Name of the Crate

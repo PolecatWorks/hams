@@ -74,15 +74,24 @@ impl AsyncHealthProbe for HttpProbe {
     }
 
     async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
-        match self
+        let response = self
             .client
             .get(self.url.clone())
             .timeout(self.timeout)
             .send()
             .await
-        {
-            Ok(response) => Ok(self.expected_codes.contains(&response.status())),
-            Err(_) => Ok(false),
+            .map_err(|e| {
+                HamsError::Message(format!("HTTP probe '{}' request failed: {e}", self.name))
+            })?;
+
+        let status = response.status();
+        if self.expected_codes.contains(&status) {
+            Ok(true)
+        } else {
+            Err(HamsError::Message(format!(
+                "HTTP probe '{}' received unexpected status {status}",
+                self.name
+            )))
         }
     }
 }
@@ -185,7 +194,12 @@ mod tests {
 
         let err_url = spawn_http_responder("500 Internal Server Error", Duration::ZERO).await;
         let probe_fail = HttpProbe::new("http_500", &err_url, None).unwrap();
-        assert!(!probe_fail.check(SystemTime::now()).await.unwrap());
+        let err_500 = probe_fail
+            .check(SystemTime::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_500.contains("500"), "unexpected 500 error: {err_500}");
 
         let custom_url = spawn_http_responder("204 No Content", Duration::ZERO).await;
         let probe_custom = HttpProbe::new("http_204", &custom_url, Some(vec![204])).unwrap();
@@ -195,6 +209,14 @@ mod tests {
         let probe_timeout = HttpProbe::new("http_timeout", &slow_url, None)
             .unwrap()
             .with_timeout(Duration::from_millis(40));
-        assert!(!probe_timeout.check(SystemTime::now()).await.unwrap());
+        let err_timeout = probe_timeout
+            .check(SystemTime::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_timeout.contains("request failed"),
+            "unexpected timeout error: {err_timeout}"
+        );
     }
 }

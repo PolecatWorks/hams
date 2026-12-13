@@ -152,8 +152,9 @@ async fn test_http_metrics_endpoint() {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
     let body = resp.text().await.expect("Failed to get body");
-    // Verify content from our mock
-    assert_eq!(body, "mock_metric 42\n");
+    // Verify built-in Prometheus output is merged cleanly with mock host metric
+    assert!(body.contains("hams_draining 0\n"), "body: {body}");
+    assert!(body.contains("mock_metric 42\n"), "body: {body}");
 
     hams.stop().expect("Failed to stop HaMS");
 }
@@ -664,5 +665,489 @@ async fn test_consolidated_async_http_probe_against_live_hams() {
     assert!(probe.check(SystemTime::now()).await.unwrap());
 
     hams.stop().expect("stop target hams");
-    assert!(!probe.check(SystemTime::now()).await.unwrap());
+    assert!(probe.check(SystemTime::now()).await.is_err());
+}
+
+#[tokio::test]
+async fn test_probe_timeout_verbose_error_and_metrics() {
+    use async_trait::async_trait;
+    use hams::error::HamsError;
+    use hams::hams::ProbePolicy;
+    use hams::probe::AsyncHealthProbe;
+
+    #[derive(Debug)]
+    struct SlowProbe;
+
+    #[async_trait]
+    impl AsyncHealthProbe for SlowProbe {
+        fn name(&self) -> &str {
+            "hung_dep"
+        }
+
+        async fn check(&self, _time: std::time::SystemTime) -> Result<bool, HamsError> {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(true)
+        }
+    }
+
+    let config = HamsConfig {
+        name: "timeout_test".to_string(),
+        version: "0.1.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut hams = Hams::new(config);
+    assert!(hams.ready_insert_with_policy(Arc::new(SlowProbe), ProbePolicy::from_millis(35, 0)));
+    hams.start().expect("start hams");
+    let port = hams.bound_port().expect("bound port");
+
+    let client = reqwest::Client::new();
+    let verbose = client
+        .get(format!("http://127.0.0.1:{port}/hams/ready_verbose"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verbose.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = verbose.json().await.unwrap();
+    assert_eq!(body["valid"], false);
+    let detail = &body["details"][0];
+    assert_eq!(detail["name"], "hung_dep");
+    assert_eq!(detail["valid"], false);
+    assert!(detail["duration_ms"].as_f64().unwrap() >= 25.0);
+    assert!(
+        detail["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out after 35ms"),
+        "detail: {detail}"
+    );
+    assert!(detail.get("cached").is_none());
+
+    let metrics_body = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_body.contains(
+            "hams_probe_checks_total{tier=\"ready\",probe=\"hung_dep\",result=\"timeout\"} 1\n"
+        ),
+        "metrics_body: {metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("hams_probe_status{tier=\"ready\",probe=\"hung_dep\"} 0\n"),
+        "metrics_body: {metrics_body}"
+    );
+
+    hams.stop().expect("stop hams");
+}
+
+#[tokio::test]
+async fn test_probe_ttl_cache_single_flight_and_negative_caching() {
+    use async_trait::async_trait;
+    use hams::error::HamsError;
+    use hams::hams::ProbePolicy;
+    use hams::probe::AsyncHealthProbe;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct SharedProbe {
+        calls: AtomicUsize,
+        healthy: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AsyncHealthProbe for SharedProbe {
+        fn name(&self) -> &str {
+            "shared_dep"
+        }
+
+        async fn check(&self, _time: std::time::SystemTime) -> Result<bool, HamsError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            if self.healthy.load(Ordering::SeqCst) {
+                Ok(true)
+            } else {
+                Err(HamsError::Message("upstream unavailable".to_string()))
+            }
+        }
+    }
+
+    let probe = Arc::new(SharedProbe {
+        calls: AtomicUsize::new(0),
+        healthy: AtomicBool::new(true),
+    });
+
+    let config = HamsConfig {
+        name: "cache_test".to_string(),
+        version: "0.1.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut hams = Hams::new(config);
+    assert!(hams.ready_insert_with_policy(probe.clone(), ProbePolicy::from_millis(0, 180)));
+    hams.start().expect("start hams");
+    let port = hams.bound_port().expect("bound port");
+
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/hams/ready_verbose");
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let c = client.clone();
+        let u = url.clone();
+        tasks.push(tokio::spawn(async move {
+            let r = c.get(&u).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+            r.json::<serde_json::Value>().await.unwrap()
+        }));
+    }
+
+    let mut misses = 0;
+    let mut hits = 0;
+    for t in tasks {
+        let json = t.await.unwrap();
+        match json["details"][0]["cached"].as_bool() {
+            Some(false) => misses += 1,
+            Some(true) => hits += 1,
+            other => panic!("expected boolean cached field, got {other:?}: {json}"),
+        }
+    }
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(misses, 1);
+    assert_eq!(hits, 7);
+
+    // Expire TTL and fail upstream -> negative cache serves error immediately without re-invoking probe
+    tokio::time::sleep(Duration::from_millis(210)).await;
+    probe.healthy.store(false, Ordering::SeqCst);
+
+    let miss_fail: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(miss_fail["valid"], false);
+    assert_eq!(miss_fail["details"][0]["cached"], false);
+    assert_eq!(miss_fail["details"][0]["error"], "upstream unavailable");
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+
+    let hit_fail: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(hit_fail["valid"], false);
+    assert_eq!(hit_fail["details"][0]["cached"], true);
+    assert_eq!(hit_fail["details"][0]["error"], "upstream unavailable");
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+
+    let metrics_body = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_body
+            .contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"shared_dep\"} 8\n"),
+        "metrics_body: {metrics_body}"
+    );
+    assert!(
+        metrics_body.contains(
+            "hams_probe_checks_total{tier=\"ready\",probe=\"shared_dep\",result=\"pass\"} 1\n"
+        ),
+        "metrics_body: {metrics_body}"
+    );
+    assert!(
+        metrics_body.contains(
+            "hams_probe_checks_total{tier=\"ready\",probe=\"shared_dep\",result=\"error\"} 1\n"
+        ),
+        "metrics_body: {metrics_body}"
+    );
+
+    hams.stop().expect("stop hams");
+}
+
+#[tokio::test]
+async fn test_builtin_prometheus_metrics_merge_drain_and_removal_cleanup() {
+    let config = HamsConfig {
+        name: "metrics_lifecycle".to_string(),
+        version: "0.1.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut hams = Hams::new(config);
+    let m_alive = Manual::new("mem_alive", true);
+    let m_temp = Manual::new("temp_ready", true);
+    assert!(hams.alive_insert(Arc::new(m_alive.clone())));
+    assert!(hams.ready_insert(Arc::new(m_temp.clone())));
+
+    // Deliberately omit trailing newline on host metric to verify newline normalization
+    hams.register_prometheus_closure(|| "app_custom_gauge 7".to_string())
+        .unwrap();
+
+    hams.start().expect("start hams");
+    let port = hams.bound_port().expect("bound port");
+    let client = reqwest::Client::new();
+
+    // Evaluate both alive and ready so their metrics populate
+    assert_eq!(
+        client
+            .get(format!("http://127.0.0.1:{port}/hams/alive"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("http://127.0.0.1:{port}/hams/ready"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    let metrics_1 = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_1.contains("hams_draining 0\n"), "{metrics_1}");
+    assert!(
+        metrics_1.contains("hams_probe_status{tier=\"alive\",probe=\"mem_alive\"} 1\n"),
+        "{metrics_1}"
+    );
+    assert!(
+        metrics_1.contains("hams_probe_status{tier=\"ready\",probe=\"temp_ready\"} 1\n"),
+        "{metrics_1}"
+    );
+    assert!(
+        metrics_1.ends_with("\napp_custom_gauge 7\n"),
+        "expected newline-separated merged metric: {metrics_1}"
+    );
+
+    // Removing temp_ready drops its Prometheus series immediately; drain flips hams_draining to 1
+    assert!(hams.ready_remove_by_name("temp_ready"));
+    hams.drain().expect("enter drain");
+
+    let metrics_2 = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_2.contains("hams_draining 1\n"), "{metrics_2}");
+    assert!(
+        !metrics_2.contains("temp_ready"),
+        "removed probe must not emit stale series: {metrics_2}"
+    );
+
+    hams.stop().expect("stop hams");
+}
+
+#[tokio::test]
+async fn test_network_probe_verbose_error_diagnostics() {
+    use hams::probe::tcp::TcpProbe;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a failing HTTP responder (500) and obtain an unbound closed port for TCP
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = http_listener.accept().await {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let http_probe =
+        HttpProbe::new("http_err", &format!("http://{http_addr}/status"), None).unwrap();
+    let tcp_probe = TcpProbe::new("tcp_err", &closed_addr.to_string(), 200).unwrap();
+
+    let config = HamsConfig {
+        name: "net_diag_test".to_string(),
+        version: "0.1.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut hams = Hams::new(config);
+    assert!(hams.ready_insert(Arc::new(http_probe)));
+    assert!(hams.ready_insert(Arc::new(tcp_probe)));
+    hams.start().expect("start hams");
+    let port = hams.bound_port().expect("bound port");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/hams/ready_verbose"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let json: serde_json::Value = resp.json().await.unwrap();
+    let details = json["details"].as_array().unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0]["name"], "http_err");
+    assert!(
+        details[0]["error"].as_str().unwrap().contains("500"),
+        "expected HTTP 500 error detail: {}",
+        details[0]
+    );
+    assert_eq!(details[1]["name"], "tcp_err");
+    assert!(
+        details[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed connecting"),
+        "expected TCP error detail: {}",
+        details[1]
+    );
+
+    hams.stop().expect("stop hams");
+}
+
+#[tokio::test]
+async fn test_ffi_insert_with_options_timeout_and_cache() {
+    use hams::probe::custom::{probe_custom_boxed, probe_custom_free, probe_custom_new};
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct State {
+        calls: AtomicUsize,
+        sleep_ms: std::sync::atomic::AtomicU64,
+    }
+
+    extern "C" fn custom_check(ptr: *const libc::c_void) -> i32 {
+        let st = unsafe { &*(ptr as *const State) };
+        st.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = st.sleep_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        1
+    }
+
+    extern "C" fn custom_free(ptr: *mut libc::c_void) {
+        unsafe {
+            drop(Box::from_raw(ptr as *mut State));
+        }
+    }
+
+    let cached_state = Box::into_raw(Box::new(State {
+        calls: AtomicUsize::new(0),
+        sleep_ms: std::sync::atomic::AtomicU64::new(0),
+    }));
+    let slow_state = Box::into_raw(Box::new(State {
+        calls: AtomicUsize::new(0),
+        sleep_ms: std::sync::atomic::AtomicU64::new(120),
+    }));
+
+    let h_name = CString::new("ffi_opts").unwrap();
+    let h_ver = CString::new("0.1.0").unwrap();
+    let h_addr = CString::new("127.0.0.1:0").unwrap();
+    let p_cached = CString::new("ffi_cached").unwrap();
+    let p_timeout = CString::new("ffi_slow").unwrap();
+
+    let (port, h_num) = unsafe {
+        let h = hams::hams_new(h_name.as_ptr(), h_ver.as_ptr(), h_addr.as_ptr());
+        let cached = probe_custom_new(
+            p_cached.as_ptr(),
+            Some(custom_check),
+            Some(custom_free),
+            cached_state as *mut libc::c_void,
+        );
+        assert_eq!(
+            hams::hams_ready_insert_with_options(h, probe_custom_boxed(cached), 0, 250),
+            1
+        );
+        assert_eq!(probe_custom_free(cached), 1);
+
+        let slow = probe_custom_new(
+            p_timeout.as_ptr(),
+            Some(custom_check),
+            Some(custom_free),
+            slow_state as *mut libc::c_void,
+        );
+        assert_eq!(
+            hams::hams_alive_insert_with_options(h, probe_custom_boxed(slow), 25, 0),
+            1
+        );
+        assert_eq!(probe_custom_free(slow), 1);
+
+        assert_eq!(hams::hams_start(h), 1);
+        (hams::hams_bound_port(h), h as usize)
+    };
+
+    let client = reqwest::Client::new();
+    let r1: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/hams/ready_verbose"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["details"][0]["cached"], false);
+
+    let r2: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/hams/ready_verbose"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["details"][0]["cached"], true);
+
+    let alive_resp = client
+        .get(format!("http://127.0.0.1:{port}/hams/alive_verbose"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        alive_resp.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let alive_json: serde_json::Value = alive_resp.json().await.unwrap();
+    assert!(
+        alive_json["details"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out after 25ms"),
+        "alive_json: {alive_json}"
+    );
+
+    let metrics = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"ffi_cached\"} 1\n"),
+        "metrics: {metrics}"
+    );
+    assert!(
+        metrics.contains(
+            "hams_probe_checks_total{tier=\"alive\",probe=\"ffi_slow\",result=\"timeout\"} 1\n"
+        ),
+        "metrics: {metrics}"
+    );
+
+    unsafe {
+        let h = h_num as *mut hams::hams::Hams;
+        assert_eq!(hams::hams_stop(h), 1);
+        assert_eq!(hams::hams_free(h), 1);
+    }
 }

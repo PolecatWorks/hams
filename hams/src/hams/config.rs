@@ -44,6 +44,25 @@ impl Default for TaskConfig {
     }
 }
 
+/// Resilience policy controlling optional per-probe evaluation timeout and TTL caching in a tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbePolicy {
+    /// Optional per-probe evaluation timeout (`None` disables the tier timeout guard).
+    pub timeout: Option<std::time::Duration>,
+    /// Optional result cache lifetime (`None` disables TTL caching).
+    pub cache_ttl: Option<std::time::Duration>,
+}
+
+impl ProbePolicy {
+    /// Construct a [`ProbePolicy`] from millisecond values (`0` disables the respective policy).
+    pub fn from_millis(timeout_ms: u64, cache_ttl_ms: u64) -> Self {
+        Self {
+            timeout: (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms)),
+            cache_ttl: (cache_ttl_ms > 0).then(|| std::time::Duration::from_millis(cache_ttl_ms)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +77,14 @@ mod tests {
                 8079
             )
         );
+    }
+
+    #[test]
+    fn test_probe_policy_from_millis() {
+        assert_eq!(ProbePolicy::default(), ProbePolicy::from_millis(0, 0));
+
+        let both = ProbePolicy::from_millis(250, 1500);
+        assert_eq!(both.timeout, Some(std::time::Duration::from_millis(250)));
+        assert_eq!(both.cache_ttl, Some(std::time::Duration::from_millis(1500)));
     }
 }

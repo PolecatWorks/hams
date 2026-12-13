@@ -1,5 +1,6 @@
 mod check;
 pub mod config;
+mod metrics;
 mod webservice;
 
 use std::{
@@ -17,6 +18,7 @@ use crate::{
     error::HamsError, hams::check::HealthCheck, probe::AsyncHealthProbe, tokio_tools::run_in_tokio,
 };
 
+pub use config::ProbePolicy;
 use config::{HamsConfig, TaskConfig};
 use futures::future::join_all;
 use libc::c_void;
@@ -341,6 +343,15 @@ impl Hams {
         self.alive.insert(probe)
     }
 
+    /// Insert probe to alive checks with an explicit resilience policy.
+    pub fn alive_insert_with_policy(
+        &mut self,
+        probe: Arc<dyn AsyncHealthProbe>,
+        policy: ProbePolicy,
+    ) -> bool {
+        self.alive.insert_with_policy(probe, policy)
+    }
+
     /// Remove probe from alive checks.
     pub fn alive_remove(&mut self, probe: &dyn AsyncHealthProbe) -> bool {
         self.alive.remove(probe)
@@ -354,6 +365,15 @@ impl Hams {
     /// Insert probe to ready checks.
     pub fn ready_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.ready.insert(probe)
+    }
+
+    /// Insert probe to ready checks with an explicit resilience policy.
+    pub fn ready_insert_with_policy(
+        &mut self,
+        probe: Arc<dyn AsyncHealthProbe>,
+        policy: ProbePolicy,
+    ) -> bool {
+        self.ready.insert_with_policy(probe, policy)
     }
 
     /// Remove probe from ready checks.
@@ -371,6 +391,15 @@ impl Hams {
         self.startup.insert(probe)
     }
 
+    /// Insert probe to startup checks with an explicit resilience policy.
+    pub fn startup_insert_with_policy(
+        &mut self,
+        probe: Arc<dyn AsyncHealthProbe>,
+        policy: ProbePolicy,
+    ) -> bool {
+        self.startup.insert_with_policy(probe, policy)
+    }
+
     /// Remove probe from startup checks.
     pub fn startup_remove(&mut self, probe: &dyn AsyncHealthProbe) -> bool {
         self.startup.remove(probe)
@@ -379,6 +408,19 @@ impl Hams {
     /// Remove probe from startup checks by name.
     pub fn startup_remove_by_name(&mut self, name: &str) -> bool {
         self.startup.remove_by_name(name)
+    }
+
+    /// Render built-in Prometheus 0.0.4 metrics across `alive`, `ready`, and `startup` tiers plus `hams_draining`.
+    pub fn render_builtin_metrics(&self) -> String {
+        let mut snapshots = self.alive.metric_snapshots();
+        snapshots.extend(self.ready.metric_snapshots());
+        snapshots.extend(self.startup.metric_snapshots());
+        metrics::format_prometheus_metrics(self.is_draining(), &snapshots)
+    }
+
+    pub(crate) fn merge_metrics(&self, host: Option<&str>) -> String {
+        let builtin = self.render_builtin_metrics();
+        metrics::merge_prometheus_metrics(&builtin, host)
     }
 
     /// Insert probe to preflight checks.

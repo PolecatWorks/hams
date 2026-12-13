@@ -302,8 +302,8 @@ int main(void) {
         rc = 5;
         goto cleanup;
     }
-    if (hams_ready_insert(hams, ready_manual) != 1) {
-        print_last_error("hams_ready_insert(manual) failed");
+    if (hams_ready_insert_with_options(hams, ready_manual, 2000, 0) != 1) {
+        print_last_error("hams_ready_insert_with_options(manual) failed");
         rc = 5;
         goto cleanup;
     }
@@ -392,11 +392,22 @@ int main(void) {
     }
     uint16_t port = (uint16_t)bound_port;
 
-    char resp[4096];
+    char resp[32768];
     int status = 0;
 
     if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 200) {
         fprintf(stderr, "GET /hams/alive expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
+    if (http_get_with_retry(port, "/hams/alive_verbose", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/alive_verbose expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    if (strstr(resp, "\"duration_ms\":") == NULL || strstr(resp, "\"c_custom\"") == NULL) {
+        fprintf(stderr, "GET /hams/alive_verbose missing duration_ms or c_custom: %s\n", resp);
         rc = 8;
         goto cleanup;
     }
@@ -415,6 +426,16 @@ int main(void) {
 
     if (http_get_with_retry(port, "/hams/metrics", &status, resp, sizeof(resp)) != 0 || status != 200) {
         fprintf(stderr, "GET /hams/metrics expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    if (strstr(resp, "hams_draining 0") == NULL) {
+        fprintf(stderr, "GET /hams/metrics missing built-in 'hams_draining 0': %s\n", resp);
+        rc = 8;
+        goto cleanup;
+    }
+    if (strstr(resp, "hams_probe_status{tier=\"alive\",probe=\"c_custom\"} 1") == NULL) {
+        fprintf(stderr, "GET /hams/metrics missing built-in 'hams_probe_status' for c_custom: %s\n", resp);
         rc = 8;
         goto cleanup;
     }
