@@ -1,0 +1,158 @@
+# C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract
+
+- **Status**: `active`
+- **Owner**: PolecatWorks (`hams` — Canonical Owner Repo)
+- **Last Updated**: `2026-12-13`
+- **Related PRDs**: [HaMS Core](../prds/hams-prd.md), [Cross-Language C-API & Unified Logging](../prds/c-api-and-logging-prd.md), [Safe Rust Wrapper (`hamsrs`)](../prds/hamsrs-prd.md)
+
+## Overview
+
+This document is the canonical technical contract for integrating with **HaMS** across language boundaries. All core capabilities are built into the `hams` crate as a C-compatible dynamic shared library (`crate-type = ["cdylib", "rlib"]`, producing `libhams.so` on Linux and `libhams.dylib` on macOS), with C headers generated automatically at build time via `cbindgen` (`hams/build.rs` → `hams.h`, `ffi-log2/build.rs` → `ffi-log2.h`).
+
+---
+
+## Component & Boundary Architecture
+
+```mermaid
+flowchart TB
+    subgraph Consumers["Consumer Applications"]
+        RustApp["Rust Service"]
+        CApp["C / C++ Service"]
+        PolyApp["Node.js / Kotlin / Python Service"]
+    end
+
+    subgraph Wrapper["Safe Rust Wrapper Crate (hamsrs)"]
+        HamsWrap["hamsrs::Hams (RAII Drop, Send + Sync)"]
+        ProbeWraps["ProbeManual / ProbeKick / ProbeHttp / ProbeDns / ProbeTcp / ProbeCustom"]
+        FfiDecl["hamsrs::ffi (#[link(name = 'hams', kind = 'dylib')])"]
+    end
+
+    subgraph SharedObj["libhams Shared Object (hams + ffi-log2)"]
+        Exports["extern 'C' Exports (hams/src/lib.rs, probe/*.rs)"]
+        PanicGate["ffi_helpers (null_pointer_check!, catch_panic!, last_error)"]
+        LogBridge["ffi-log2 DLog -> Host LogParam Callbacks"]
+        Core["hams::hams::Hams + Dedicated Tokio Runtime Thread"]
+        Warp["Embedded Warp HTTP Server (/hams/*)"]
+    end
+
+    RustApp --> HamsWrap & ProbeWraps
+    HamsWrap & ProbeWraps --> FfiDecl
+    FfiDecl --> Exports
+    CApp --> Exports
+    PolyApp --> Exports
+
+    Exports --> PanicGate --> Core
+    Core --> Warp
+    Core --> LogBridge
+    LogBridge -.->|"enabled / log / flush"| Consumers
+```
+
+---
+
+## 1. C-ABI Export Surface & Ownership Rules
+
+Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enforces:
+1. **Null-pointer defense** via `ffi_helpers::null_pointer_check!`.
+2. **Panic containment** via `ffi_helpers::catch_panic!` so Rust panics never unwind across FFI.
+3. **Thread-local error diagnostics** via `ffi_helpers::error_handling` (`last_error_length`, `error_message_utf8`).
+
+### Return Code Convention (`FFIEnum`)
+
+| Variant | Value | Meaning |
+| :--- | :---: | :--- |
+| `Success` | `1` | Operation succeeded (or boolean `true` for insert/remove/check) |
+| `NullError` | `0` | Null pointer passed, failure sentinel, or boolean `false` |
+| `UnknownError` | `-1` | Catch-all error / panic / probe check error |
+| `CStringError` | `-2` | C string conversion / UTF-8 failure |
+| `AlreadyRunning` | `-3` | `hams_start` invoked while already active |
+| `NotRunning` | `-4` | `hams_stop` invoked while not running |
+
+### Core Lifecycle, Callback & Metadata Exports
+
+| Symbol | Ownership / Lifetime Contract |
+| :--- | :--- |
+| `hams_version() -> *const c_char` | Allocates owned `CString`; caller **must** release via `hams_version_free(ptr)`. |
+| `hams_version_free(ptr: *mut c_char)` | Frees string returned by `hams_version` (no-op on null). |
+| `hams_logger_init(param: LogParam) -> i32` | Initializes global `ffi-log2` logger once; copies `LogParam` function pointers. |
+| `hams_new(name, version, address, logging) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. |
+| `hams_free(ptr: *mut Hams) -> i32` | Reclaims `Box<Hams>` and drops it. Pointer must not be used afterward. |
+| `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, binds Warp HTTP server, and attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`). |
+| `hams_stop(ptr: *mut Hams) -> i32` | Cancels internal `CancellationToken`, joins the background thread, triggers shutdown callback, runs shutdown tasks/checks, and returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). |
+| `hams_register_shutdown(ptr, cb, state) -> i32` | Stores `extern "C" fn(*mut c_void)` and opaque `state` pointer; caller guarantees `state` stays valid until `hams_deregister_shutdown` or `hams_free`. |
+| `hams_deregister_shutdown(ptr) -> i32` | Clears registered shutdown callback. |
+| `hams_register_prometheus(ptr, cb, cb_free, state) -> i32` | Stores `cb(state) -> *mut c_char` and `cb_free(*mut c_char)`; on each `/hams/metrics` scrape, HaMS copies the returned C string and immediately invokes `cb_free`. |
+| `hams_deregister_prometheus(ptr) -> i32` | Clears registered Prometheus metrics callback. |
+
+### Polymorphic Probe Exports (`BoxedHealthProbe`)
+
+Probes implement `HealthProbe: Sync + Send` using `#[thin_trait_object]`, erasing concrete probe types into a single FFI-safe pointer (`*mut BoxedHealthProbe<'static>`):
+- `fn name(&self) -> *const c_char` — returns a borrowed pointer to the probe's internal `CString` (receiver must **not** free).
+- `fn check(&self, time: time_t) -> c_int` — returns `1` (healthy), `0` (unhealthy), or `-1` (error).
+- Inside `hams`, each `BoxedHealthProbe` is wrapped in `FFIProbe` (`Arc<BoxedHealthProbe<'static>>`) implementing `AsyncHealthProbe`, executing synchronous `check()` inside `tokio::task::spawn_blocking` so blocking network/FFI probes never stall the Tokio executor.
+- Probe identity for deduplication (`Hash` / `Eq` in `HealthCheck`'s `HashSet`) is strictly the probe's **name** (not pointer address).
+
+| Probe Family | Constructor / Mutators / Box / Free |
+| :--- | :--- |
+| **Manual** | `probe_manual_new(name, check)`, `probe_manual_enable`, `probe_manual_disable`, `probe_manual_toggle`, `probe_manual_check`, `probe_manual_boxed`, `probe_manual_free` |
+| **Kick (Watchdog)** | `probe_kick_new(name, margin_secs)`, `probe_kick_kick`, `probe_kick_boxed`, `probe_kick_free` |
+| **HTTP** | `probe_http_new(name, url, codes, codes_len)`, `probe_http_boxed`, `probe_http_free` |
+| **DNS** | `probe_dns_new(name, host)`, `probe_dns_boxed`, `probe_dns_free` |
+| **TCP** | `probe_tcp_new(name, addr, timeout_ms)`, `probe_tcp_boxed`, `probe_tcp_free` |
+| **Generic Boxed** | `probe_free(ptr: *mut BoxedHealthProbe)` (only needed if a boxed probe is *not* handed off to an insert/remove function) |
+
+**Ownership Transfer Rule for Probe Registration**:
+- `probe_*_boxed(concrete_ptr)` clones the underlying `Arc`-backed probe handle and returns a **newly heap-allocated** `*mut BoxedHealthProbe<'static>`.
+- `hams_alive_insert`, `hams_alive_remove`, `hams_ready_insert`, `hams_ready_remove`, `hams_startup_insert`, `hams_startup_remove`, `hams_startup_task_insert`, and `hams_shutdown_task_insert` **always take ownership** of the passed `*mut BoxedHealthProbe<'static>` pointer and free/store it internally. Callers must **never** call `probe_free` on a pointer passed to these functions, and must call `probe_*_boxed` fresh for each registration or removal call.
+
+---
+
+## 2. Cross-Boundary Logging ABI (`ffi-log2`)
+
+`ffi-log2` bridges Rust's `log` facade inside `libhams` to any host logger via `#[repr(C)]` types exported into `ffi-log2.h`:
+- `RustStr { ptr: *const u8, len: usize }` — borrowed UTF-8 slice (`ptr == null` represents `None`).
+- `RustString { ptr: *mut u8, cap: usize, len: usize }` — owned formatted message string.
+- `ExternCLevel` (`Error=1..Trace=5`) & `ExternCLevelFilter` (`Off=0..Trace=5`).
+- `ExternCMetadata { level: ExternCLevel, target: RustStr }`.
+- `ExternCRecord { metadata, message: RustString, module_path: RustStr, file: RustStr, line: i64 }` (`line == -1` represents `None`).
+- `LogParam { enabled, log, flush, level }` — passed to `hams_logger_init`. For Rust hosts, `ffi_log2::log_param()` constructs this automatically from the host's active `log::logger()`.
+
+---
+
+## 3. Embedded HTTP Operational API Contract
+
+Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`). All routes are mounted under `/hams`:
+
+| Method & Path | Response Content-Type | Success (`200 OK`) | Failure / Degraded |
+| :--- | :--- | :--- | :--- |
+| `GET /hams/alive` | `application/json` | `{"name":"alive","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
+| `GET /hams/alive_verbose` | `application/json` | `{"name":"alive","valid":true,"details":[{"name":"...","valid":true}]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/ready` | `application/json` | `{"name":"ready","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
+| `GET /hams/ready_verbose` | `application/json` | `{"name":"ready","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/startup` | `application/json` | `{"name":"startup","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
+| `GET /hams/startup_verbose` | `application/json` | `{"name":"startup","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/version` | `application/json` | `{"name":"<app>","version":"<app_ver>","hams_name":"hams","hams_version":"<ver>"}` | `500` on internal error |
+| `GET /hams/metrics` | `text/plain; version=0.0.4` | Prometheus text from host callback (or `"No metrics registered"`) | `500` on lock/response failure |
+| `POST /hams/shutdown` | `application/json` | Triggers host shutdown callback and returns version payload | `500` on callback/lock failure |
+
+*(Note: `shutdown` currently matches any HTTP method on `/hams/shutdown` in `hams/src/hams/webservice.rs`, though `POST /hams/shutdown` is the documented convention and Kubernetes `preStop` HTTP hooks issue `GET`.)*
+
+---
+
+## 4. Safe Rust Wrapper (`hamsrs`) Dynamic Linking & `rpath`
+
+- `hamsrs/src/ffi/mod.rs` links dynamically via `#[link(name = "hams", kind = "dylib")]`.
+- `hamsrs/build.rs` configures `cargo:rustc-link-search` for `../target/lib`, `../target/debug`, `../target/release`, and `../target/debug/deps`, and embeds runtime search paths:
+  - **Linux**: `-Wl,-rpath,$ORIGIN/../lib`
+  - **macOS**: `-Wl,-rpath,@loader_path/../lib` (requiring `install_name_tool -id @rpath/../lib/libhams.dylib` on the staged dylib).
+- `hamsrs::Hams` wraps `*mut ffi::Hams` + `CancellationToken`, automatically binds `hams_register_shutdown` to cancel the token on shutdown, implements `Send + Sync`, and invokes `hams_free` in `Drop`.
+
+---
+
+## 5. Known Contract Discrepancies to Track via Future Specs
+
+The following discrepancies exist in the current baseline and should be addressed via formal specs in [`spec/specs/`](../specs/README.md):
+1. **Kick probe unit mismatch in `hamsrs`**: `hams/src/lib.rs` `probe_kick_new` interprets `margin_secs: c_int` as seconds, whereas `hamsrs/src/probes/kick.rs` currently passes `margin.as_millis()` as `u64`.
+2. **Manual probe enable signature mismatch in `hamsrs`**: `hams/src/lib.rs` defines `probe_manual_enable(ptr: *mut Manual) -> i32`, whereas `hamsrs/src/ffi/mod.rs` declares an extra `valid: bool` parameter.
+3. **Safe metrics callback in `hamsrs`**: `hamsrs::Hams::register_prometheus` is currently `unsafe` and takes raw C function pointers rather than a safe `Fn() -> String + Send + 'static` closure adapter.
+4. **FFI last-error forwarding in `hamsrs`**: `hamsrs` currently maps C-API failure codes to generic `HamsError::Message(...)` strings instead of reading the thread-local error message from `ffi_helpers`.
+5. **Cancellation token box lifetime in `hamsrs::Hams::new`**: `Box::into_raw(ct_box)` passed to `hams_register_shutdown` is not currently reclaimed on `Drop`.
