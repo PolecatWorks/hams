@@ -1,0 +1,10 @@
+<settings>
+  <!-- Google-hosted Maven Central mirror; repo.maven.apache.org rate-limits (HTTP 429) shared CI runners. -->
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+    </mirror>
+  </mirrors>
+</settings>
