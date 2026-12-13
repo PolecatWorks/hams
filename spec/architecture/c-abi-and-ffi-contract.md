@@ -32,9 +32,9 @@ flowchart TB
         PanicGate["ffi_helpers (null_pointer_check!, catch_panic!, last_error)"]
         LogBridge["ffi-log2 DLog -> Host LogParam Callbacks"]
         Core["hams::hams::Hams + Dedicated Tokio Runtime Thread"]
-        Registry["HealthCheck: RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>"]
+        Registry["HealthCheck: RwLock of ProbeEntry (Policy + Cache + Metrics)"]
         Probes["Shared Async reqwest::Client + Native Async DNS/TCP + CustomProbe (spawn_blocking)"]
-        Warp["Embedded Warp HTTP Server (/hams/*)"]
+        Warp["Embedded Warp HTTP Server (/hams/* + Merged Prometheus Exposition)"]
     end
 
     RustApp --> HamsWrap & ProbeWraps
@@ -55,23 +55,43 @@ flowchart TB
 ```mermaid
 flowchart LR
     subgraph Concrete["Concrete Probes (AsyncHealthProbe)"]
-        Manual["Manual (Arc<AtomicBool>, inline)"]
+        Manual["Manual (Arc AtomicBool, inline)"]
         Kick["Kick (monotonic Instant, inline)"]
-        Http["HttpProbe (shared async reqwest::Client)"]
-        Dns["DnsProbe (tokio::net::lookup_host)"]
-        Tcp["TcpProbe (tokio::net::TcpStream::connect)"]
-        Custom["CustomProbe (Arc<CustomProbeInner>)"]
+        Http["HttpProbe (shared async reqwest Client)"]
+        Dns["DnsProbe (tokio lookup_host)"]
+        Tcp["TcpProbe (tokio TcpStream connect)"]
+        Custom["CustomProbe (Arc CustomProbeInner)"]
     end
 
-    Boxed["BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)"]
-    Health["HealthCheck Registry\nRwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>"]
-    Snapshot["Snapshot Vec<Arc<dyn AsyncHealthProbe>>\n(drop read lock before join_all)"]
+    Boxed["BoxedHealthProbe(Arc dyn AsyncHealthProbe)"]
+    Health["HealthCheck Registry\nRwLock HashMap String to Arc ProbeEntry"]
+    Snapshot["Snapshot Vec Arc ProbeEntry\n(drop read lock before awaiting)"]
     Worker["tokio::task::spawn_blocking\n(check_cb(state) -> Drop invokes free_state_cb once)"]
 
     Manual & Kick & Http & Dns & Tcp & Custom --> Boxed
-    Boxed -->|"hams_*_insert / remove takes Box ownership"| Health
+    Boxed -->|"hams_*_insert / insert_with_options / remove"| Health
     Health -->|"Brief read guard"| Snapshot
     Custom -->|"Blocking host C callback"| Worker
+```
+
+### Resilient Evaluation & Metrics Merge Pipeline
+
+```mermaid
+flowchart LR
+    Snapshot["Snapshot Arc ProbeEntry\n(probe + ProbePolicy + Cache Mutex + ProbeMetrics)"] --> HasTTL{"cache_ttl configured?"}
+    HasTTL -->|"No"| Guard["Apply optional tokio::time::timeout"]
+    HasTTL -->|"Yes"| LockCache["Acquire single-flight cache Mutex"]
+    LockCache --> CheckFresh{"Cached within TTL?"}
+    CheckFresh -->|"Hit"| RecordHit["Increment cache_hits_total\nReturn cached status + duration_ms + error"]
+    CheckFresh -->|"Miss"| Guard
+    Guard -->|"Timeout elapsed"| RecordTimeout["Record error & timeout reason\nUpdate ProbeMetrics & TTL Cache"]
+    Guard -->|"probe.check(time) finishes"| RecordLive["Record pass/fail/error & latency\nUpdate ProbeMetrics & TTL Cache"]
+    RecordHit & RecordTimeout & RecordLive --> VerboseOut["Verbose Health JSON\n(name, valid, duration_ms, error?, cached?)"]
+
+    ScrapeMetrics["GET /hams/metrics"] --> SnapshotMetrics["Snapshot ProbeMetrics across alive/ready/startup + hams_draining"]
+    SnapshotMetrics --> FormatProm["Render Prometheus 0.0.4 Built-In Series"]
+    ScrapeMetrics --> HostCb["Invoke optional host prometheus_cb"]
+    FormatProm & HostCb --> Merge["Merge Built-In + Host Metrics (newline-separated)"]
 ```
 
 ### Lifecycle State Machine
@@ -133,15 +153,18 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 
 All probes implement `AsyncHealthProbe: Debug + Send + Sync` directly (`fn name(&self) -> &str` and `async fn check(&self, time: SystemTime) -> Result<bool, HamsError>`), and are erased across the C-ABI through an opaque `BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)` handle (eliminating `thin_trait_object` and `FFIProbe` across both `hams` and `hamsrs`):
 - **Opaque C Header Compatibility**: `BoxedHealthProbe` is a normal opaque Rust struct emitted by `cbindgen` as `typedef struct BoxedHealthProbe BoxedHealthProbe;`, preserving C source compatibility for all `probe_*_boxed`, `probe_free`, and `hams_*_insert`/`remove` functions.
-- **Tier Registry & Non-Blocking Snapshots**: `HealthCheck` stores probes in `Arc<std::sync::RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>>`, keyed strictly by probe name (`&str`). Health evaluations acquire a brief read lock to snapshot `Vec<Arc<dyn AsyncHealthProbe>>` and release the lock before `join_all`.
+- **Tier Registry & Non-Blocking Snapshots**: `HealthCheck` stores entries in `Arc<std::sync::RwLock<HashMap<String, Arc<ProbeEntry>>>>`, keyed strictly by probe name (`&str`). Each `ProbeEntry` bundles `probe: Arc<dyn AsyncHealthProbe>`, `policy: ProbePolicy { timeout: Option<Duration>, cache_ttl: Option<Duration> }`, a per-probe single-flight `cache: tokio::sync::Mutex<Option<CachedEvaluation>>`, and `metrics: std::sync::Mutex<ProbeMetrics>`. Health evaluations acquire a brief read lock to snapshot `Vec<Arc<ProbeEntry>>` and release the lock before awaiting any probe evaluations.
+- **Per-Probe Timeouts & Single-Flight TTL Caching**:
+  - When `policy.timeout` is `Some(limit)`, `ProbeEntry` enforces `tokio::time::timeout(limit, ...)` around live evaluation and maps expiration to a timeout failure reason.
+  - When `policy.cache_ttl` is `Some(ttl)`, concurrent scrapes acquire the entry's `tokio::sync::Mutex` so only one upstream `probe.check(time)` runs per expired TTL window while subsequent/concurrent callers reuse the cached healthy, failing, error, or timeout result and increment `cache_hits_total`. Both `timeout` and `cache_ttl` default to `None` (`0` ms in C-API).
 - **Inline In-Memory Probes**: `Manual` (using lock-free `Arc<AtomicBool>`) and `Kick` (using monotonic `Instant`) evaluate inline with zero `spawn_blocking` hop.
 - **Native Async Network Probes**:
-  - `HttpProbe` consolidates the former blocking `http.rs` and unused `async_http.rs` into a single async `HttpProbe` sharing a process-wide connection-pooling `reqwest::Client` with per-request timeouts (dropping `reqwest/blocking`).
-  - `DnsProbe` evaluates asynchronously via `tokio::net::lookup_host`.
-  - `TcpProbe` validates address format (`host:port` / `SocketAddr`) syntactically at construction (zero blocking DNS resolution in constructors) and connects asynchronously via `tokio::time::timeout` + `tokio::net::TcpStream::connect`.
+  - `HttpProbe` consolidates the former blocking `http.rs` and unused `async_http.rs` into a single async `HttpProbe` sharing a process-wide connection-pooling `reqwest::Client` with per-request timeouts (dropping `reqwest/blocking`), returning actionable error reasons on request failures or unexpected status codes.
+  - `DnsProbe` evaluates asynchronously via `tokio::net::lookup_host`, returning resolution errors when lookups fail.
+  - `TcpProbe` validates address format (`host:port` / `SocketAddr`) syntactically at construction (zero blocking DNS resolution in constructors) and connects asynchronously via `tokio::time::timeout` + `tokio::net::TcpStream::connect`, returning timeout or connection error reasons on failure.
 - **Blocking Isolation for Custom Callbacks**: `CustomProbe` executes host `check_cb(state)` inside `tokio::task::spawn_blocking` so foreign blocking callbacks never stall the Tokio reactor.
 
-| Probe Family | Constructor / Mutators / Box / Free |
+| Probe Family / Registration | Constructor / Mutators / Box / Free / Registration |
 | :--- | :--- |
 | **Manual** | `probe_manual_new(name, check)`, `probe_manual_enable`, `probe_manual_disable`, `probe_manual_toggle`, `probe_manual_check`, `probe_manual_boxed`, `probe_manual_free` |
 | **Kick (Watchdog)** | `probe_kick_new(name, margin_ms: u64)` (monotonic `Instant` deadline), `probe_kick_kick`, `probe_kick_boxed`, `probe_kick_free` |
@@ -149,6 +172,7 @@ All probes implement `AsyncHealthProbe: Debug + Send + Sync` directly (`fn name(
 | **DNS** | `probe_dns_new(name, host)`, `probe_dns_boxed`, `probe_dns_free` |
 | **TCP** | `probe_tcp_new(name, addr, timeout_ms)`, `probe_tcp_boxed`, `probe_tcp_free` |
 | **Custom** | `probe_custom_new(name, check_cb, free_state_cb, state)`, `probe_custom_boxed`, `probe_custom_free` |
+| **Tier Registration (with Options)** | `hams_alive_insert_with_options(ptr, probe, timeout_ms, cache_ttl_ms)`, `hams_ready_insert_with_options(ptr, probe, timeout_ms, cache_ttl_ms)`, `hams_startup_insert_with_options(ptr, probe, timeout_ms, cache_ttl_ms)` (`0` disables timeout or TTL caching) |
 | **Generic Boxed** | `probe_free(ptr: *mut BoxedHealthProbe)` (only needed if a boxed probe is *not* handed off to an insert/remove function) |
 
 #### Custom Host Probe Signatures & Ownership (`CustomProbe`)
@@ -164,7 +188,7 @@ All probes implement `AsyncHealthProbe: Debug + Send + Sync` directly (`fn name(
 
 **Ownership Transfer Rule for Probe Registration**:
 - `probe_*_boxed(concrete_ptr)` clones the underlying `Arc<dyn AsyncHealthProbe>` and returns a **newly heap-allocated** `*mut BoxedHealthProbe`.
-- `hams_alive_insert`, `hams_alive_remove`, `hams_ready_insert`, `hams_ready_remove`, `hams_startup_insert`, `hams_startup_remove`, `hams_startup_task_insert`, and `hams_shutdown_task_insert` **always take ownership** of the passed `*mut BoxedHealthProbe` pointer and unbox/store it internally. Callers must **never** call `probe_free` on a pointer passed to these functions, and must call `probe_*_boxed` fresh for each registration or removal call.
+- `hams_alive_insert`, `hams_alive_insert_with_options`, `hams_alive_remove`, `hams_ready_insert`, `hams_ready_insert_with_options`, `hams_ready_remove`, `hams_startup_insert`, `hams_startup_insert_with_options`, `hams_startup_remove`, `hams_startup_task_insert`, and `hams_shutdown_task_insert` **always take ownership** of the passed `*mut BoxedHealthProbe` pointer and unbox/store it internally. Callers must **never** call `probe_free` on a pointer passed to these functions, and must call `probe_*_boxed` fresh for each registration or removal call. For the `*_with_options` functions, `timeout_ms == 0` disables the tier timeout wrapper and `cache_ttl_ms == 0` disables TTL caching.
 
 ### Dead-Code & Dependency Cleanup
 - Deleted unused modules: `hams/src/preflight.rs` (along with the `serde_with` dependency), `hams/src/probe/async_http.rs` (consolidated into `hams/src/probe/http.rs`), `hams/src/probe/ffitraits.rs`, and `hamsrs/src/ffi/ffitraits.rs`.
@@ -191,16 +215,34 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; po
 | Method & Path | Response Content-Type | Success (`200 OK`) | Failure / Degraded |
 | :--- | :--- | :--- | :--- |
 | `GET /hams/alive` | `application/json` | `{"name":"alive","valid":true}` (remains `200` while draining if alive probes pass) | `503 Service Unavailable` (`"valid":false`) |
-| `GET /hams/alive_verbose` | `application/json` | `{"name":"alive","valid":true,"details":[{"name":"...","valid":true}]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/alive_verbose` | `application/json` | `{"name":"alive","valid":true,"details":[{"name":"...","valid":true,"duration_ms":0.12}]}` (`error` omitted when `None`; `cached` boolean present only when TTL caching is enabled) | `503 Service Unavailable` with per-probe `details` (`duration_ms`, optional `error`, optional `cached`) |
 | `GET /hams/ready` | `application/json` | `{"name":"ready","valid":true}` (only when not draining and all ready probes pass) | `503 Service Unavailable` (`"valid":false`, including during `Draining`) |
-| `GET /hams/ready_verbose` | `application/json` | `{"name":"ready","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` (includes `{"name":"draining","valid":false}` when draining) |
+| `GET /hams/ready_verbose` | `application/json` | `{"name":"ready","valid":true,"details":[{"name":"...","valid":true,"duration_ms":0.15,"cached":false}]}` | `503 Service Unavailable` with per-probe `details` (includes `{"name":"draining","valid":false,"duration_ms":0.0,"error":"service is draining"}` when draining) |
 | `GET /hams/startup` | `application/json` | `{"name":"startup","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
-| `GET /hams/startup_verbose` | `application/json` | `{"name":"startup","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/startup_verbose` | `application/json` | `{"name":"startup","valid":true,"details":[{"name":"...","valid":true,"duration_ms":0.08}]}` | `503 Service Unavailable` with per-probe `details` |
 | `GET /hams/version` | `application/json` | `{"name":"<app>","version":"<app_ver>","hams_name":"hams","hams_version":"<ver>"}` | `500` on internal error |
-| `GET /hams/metrics` | `text/plain; version=0.0.4` | Prometheus text from host callback (or `"No metrics registered"`) | `500` on lock/response failure |
+| `GET /hams/metrics` | `text/plain; version=0.0.4` | Valid Prometheus 0.0.4 built-in series (`hams_draining`, `hams_probe_*`) merged cleanly (newline-separated) with any host `prometheus_cb` output | `500` on lock/response failure |
 | `GET` / `POST /hams/shutdown` | `application/json` | Transitions HaMS into `Draining` (readiness → `503`, liveness remains active), triggers host shutdown callback at most once, and returns version payload | `500` on callback/lock failure |
 
-*(Note: `/hams/shutdown` accepts both `GET`—used by Kubernetes `preStop.httpGet`—and `POST`.)*
+*(Note: `/hams/shutdown` accepts both `GET`—used by Kubernetes `preStop.httpGet`—and `POST`. Verbose probe entries omit `"error"` when no error occurred and omit `"cached"` when TTL caching is disabled for that probe.)*
+
+### Built-In Prometheus Metrics Contract (`text/plain; version=0.0.4`)
+
+HaMS exports built-in operational metrics automatically on `GET /hams/metrics`—even when no host `prometheus_cb` is registered (replacing the legacy non-Prometheus `"No metrics registered"` plain-text fallback):
+
+| Metric Name | Type | Labels | Semantics |
+| :--- | :--- | :--- | :--- |
+| `hams_draining` | `gauge` | *(none)* | Always emitted; `1` when in `Draining` state, `0` otherwise. |
+| `hams_probe_status` | `gauge` | `tier`, `probe` | Last observed health status (`1` healthy, `0` unhealthy) for evaluated probes in `alive`, `ready`, and `startup`. |
+| `hams_probe_checks_total` | `counter` | `tier`, `probe`, `result` | Total live probe evaluations broken down by `result` (`pass`, `fail`, `error`, `timeout`). |
+| `hams_probe_cache_hits_total` | `counter` | `tier`, `probe` | Total evaluations served from a probe's TTL cache without invoking the underlying probe. |
+| `hams_probe_duration_seconds` | `histogram` | `tier`, `probe`, `le` | Live evaluation latency distribution (`_bucket`, `_sum`, `_count`) over fixed buckets `[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, +Inf]`; cache hits are excluded from upstream latency distribution. |
+| `hams_probe_last_duration_seconds` | `gauge` | `tier`, `probe` | Most recent live evaluation duration in seconds. |
+
+Formatting & Merge Invariants:
+- **Prometheus Label Escaping**: All label values (`tier`, `probe`, `result`) escape `\` → `\\`, `"` → `\"`, and newlines → `\n`.
+- **Deterministic Ordering & Series Cleanup**: Series are emitted in sorted order by `(tier, probe)`, and removing a probe from a tier via `hams_*_remove` drops its `ProbeEntry` so stale series are omitted on subsequent scrapes.
+- **Host Callback Merge**: Built-in metrics text is always emitted cleanly ending with `\n`; if a host `prometheus_cb` returns non-empty metrics text (non-null, non-empty after checking trailing newline), HaMS ensures exact newline separation and appends the host payload cleanly. If no host callback is registered (or returns null/empty), only the valid built-in Prometheus exposition text is returned.
 
 ---
 
@@ -221,3 +263,4 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; po
 - **Resolved in [Spec 03](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)**: Exported `hams_last_error_length`, `hams_last_error_message`, and `hams_clear_last_error` across `libhams`, removed the split-brain `hams` rlib dependency from `hamsrs/Cargo.toml`, forwarded FFI diagnostics into `HamsError::FfiError`, and replaced `hamsrs::Hams::register_prometheus` with a safe, panic/NUL-contained Rust closure wrapper (`Fn() -> String + Send + Sync + 'static`).
 - **Resolved in [Spec 06](../specs/06-graceful-drain-and-synchronous-bind-spec.md)**: Implemented the 3-state `Stopped → Running → Draining → Stopped` lifecycle with synchronous `TcpListener::bind` startup verification, at-most-once host shutdown callbacks, HTTP draining (`/hams/ready` → `503` while `/hams/alive` stays `200`), and additive `hams_drain`, `hams_is_draining`, and `hams_bound_port` C-API exports + safe `hamsrs` wrappers.
 - **Resolved in [Spec 07](../specs/07-probe-architecture-and-custom-probe-capi-spec.md)**: Simplify probe internals by replacing `thin_trait_object` + `FFIProbe` + `Mutex<HashSet>` with opaque `BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)` over `std::sync::RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>`; export `probe_custom_new`/`probe_custom_boxed`/`probe_custom_free` and upgrade `hamsrs::ProbeCustom` to wrap a real Rust closure over C-API; consolidate `HttpProbe` onto a shared async `reqwest::Client` and convert `DnsProbe`/`TcpProbe` to native async I/O; remove dead `preflight.rs` (`serde_with`) and inert `hams_new(..., logging)` / `HamsConfig::logging` flag.
+- **Planned in Spec 08**: Add additive `hams_alive_insert_with_options`, `hams_ready_insert_with_options`, and `hams_startup_insert_with_options` C-API exports + safe `hamsrs` wrappers; evolve `HealthCheck` to store `Arc<ProbeEntry>` with configurable per-probe timeouts and single-flight TTL caching; enrich `HealthProbeResult` (`duration_ms`, optional `error`, optional `cached`) and network probe error diagnostics on `*_verbose`; emit built-in `hams_draining` and `hams_probe_*` Prometheus metrics merged cleanly into `GET /hams/metrics`.
