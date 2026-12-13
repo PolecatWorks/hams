@@ -1,24 +1,23 @@
+RELEASE ?=
 
-CARGO_TARGET =$(if $(RELEASE),target/release,target/debug)
-CARGO_BUILD_FLAGS =$(if $(RELEASE),--release,)
+CARGO_TARGET = $(if $(RELEASE),target/release,target/debug)
+CARGO_BUILD_FLAGS = $(if $(RELEASE),--release,)
+SHLIB_EXT = $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+LIBHAMS = $(top_builddir)/$(CARGO_TARGET)/libhams.$(SHLIB_EXT)
 
-$(top_build_prefix)$(CARGO_TARGET)/libhams.dylib:
-	cd $(top_srcdir) && make $(CARGO_TARGET)/libhams.dylib
+$(LIBHAMS):
+	cd $(top_srcdir) && cargo build -p hams $(CARGO_BUILD_FLAGS)
 
-libhams.dylib: $(top_build_prefix)$(CARGO_TARGET)/libhams.dylib
-	cp $(top_build_prefix)$(CARGO_TARGET)/libhams.dylib ./
+node_modules: package.json package-lock.json
+	@npm ci
+	@touch node_modules
 
-node_modules package-lock.json: package.json
-	@npm i
-	@touch package-lock.json node_modules
-
-dist/cli.js: src/cli.ts src/commands/*
-dist/cli.js: | node_modules
+dist/src/cli.js: src/cli.ts src/hams.ts src/commands/start.ts src/commands/greet.ts | node_modules
 	@npm run build
 
 clean-local:
 	@rm -rf dist
 	@rm -rf node_modules
 
-check-local: libhams.dylib package-lock.json | node_modules
-	@npm run ts-start start
+check-local: $(LIBHAMS) | node_modules
+	HAMS_LIB_PATH=$(abs_top_builddir)/$(CARGO_TARGET)/libhams.$(SHLIB_EXT) npm test

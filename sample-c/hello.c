@@ -1,12 +1,23 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifdef HAVE_CONFIG_H
 #include <config.h>
 #endif
 
 #include <hams.h>
+
+static _Atomic int g_log_count = 0;
+static _Atomic int g_prometheus_free_count = 0;
 
 static bool c_log_enabled(struct ExternCMetadata logdata) {
     (void)logdata;
@@ -17,6 +28,8 @@ static void c_log_log(const struct ExternCRecord *logdata) {
     if (logdata == NULL) {
         return;
     }
+
+    atomic_fetch_add(&g_log_count, 1);
 
     const char *mod_ptr = logdata->module_path.ptr != NULL
                               ? (const char *)logdata->module_path.ptr
@@ -75,10 +88,90 @@ static char *c_prometheus_cb(const void *state) {
 }
 
 static void c_prometheus_free(char *ptr) {
-    free(ptr);
+    if (ptr != NULL) {
+        free(ptr);
+        atomic_fetch_add(&g_prometheus_free_count, 1);
+    }
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static int http_get_once(uint16_t port, const char *path, int *out_status, char *resp_buf, size_t resp_cap) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+        close(fd);
+        return -1;
+    }
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char req[256];
+    int req_len = snprintf(
+        req,
+        sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        path);
+    if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
+        close(fd);
+        return -1;
+    }
+
+    size_t sent = 0;
+    while (sent < (size_t)req_len) {
+        ssize_t n = send(fd, req + sent, (size_t)req_len - sent, 0);
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t total = 0;
+    while (total + 1 < resp_cap) {
+        ssize_t n = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    resp_buf[total] = '\0';
+    close(fd);
+
+    if (sscanf(resp_buf, "HTTP/%*d.%*d %d", out_status) != 1) {
+        return -1;
+    }
+    return 0;
+}
+
+static int http_get_with_retry(uint16_t port, const char *path, int *out_status, char *resp_buf, size_t resp_cap) {
+    for (int attempt = 0; attempt < 60; attempt++) {
+        if (http_get_once(port, path, out_status, resp_buf, resp_cap) == 0) {
+            return 0;
+        }
+        sleep_ms(50);
+    }
+    return -1;
 }
 
 int main(void) {
+    const uint16_t port = 18088;
+
     printf("sizeof(ExternCRecord) = %zu\n", sizeof(ExternCRecord));
     printf("sizeof(ExternCRecord*) = %zu\n", sizeof(ExternCRecord *));
     printf("sizeof(RustStr) = %zu\n", sizeof(RustStr));
@@ -104,6 +197,32 @@ int main(void) {
     }
     printf("libhams version: %s\n", lib_version);
     hams_version_free(lib_version);
+
+    // Verify FFI last-error forwarding on an invalid socket address.
+    struct Hams *invalid = hams_new("bad-addr", "0.1.0", "not-a-valid-address", false);
+    if (invalid != NULL) {
+        fprintf(stderr, "expected hams_new to fail for invalid address\n");
+        hams_free(invalid);
+        return 2;
+    }
+    int err_len = hams_last_error_length();
+    if (err_len <= 0) {
+        fprintf(stderr, "expected non-empty FFI last error after invalid hams_new\n");
+        return 2;
+    }
+    char *err_buf = (char *)malloc((size_t)err_len);
+    if (err_buf == NULL || hams_last_error_message(err_buf, err_len) <= 0) {
+        fprintf(stderr, "failed to read FFI last error message\n");
+        free(err_buf);
+        return 2;
+    }
+    printf("Captured expected FFI error: %s\n", err_buf);
+    free(err_buf);
+    hams_clear_last_error();
+    if (hams_last_error_length() != 0) {
+        fprintf(stderr, "expected hams_clear_last_error to reset length to 0\n");
+        return 2;
+    }
 
     struct Hams *hams = hams_new("sample-c", "0.1.0", "127.0.0.1:18088", true);
     if (hams == NULL) {
@@ -192,6 +311,12 @@ int main(void) {
         goto cleanup;
     }
 
+    if (probe_kick_kick(kick) != 1) {
+        print_last_error("probe_kick_kick failed");
+        rc = 6;
+        goto cleanup;
+    }
+
     if (hams_start(hams) != 1) {
         print_last_error("hams_start failed");
         rc = 7;
@@ -199,15 +324,68 @@ int main(void) {
     }
     started = true;
 
-    int manual_state = probe_manual_check(manual);
-    if (manual_state != 1) {
-        fprintf(stderr, "probe_manual_check expected 1, got %d\n", manual_state);
+    char resp[4096];
+    int status = 0;
+
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/alive expected 200, got %d\n", status);
         rc = 8;
         goto cleanup;
     }
 
+    if (http_get_with_retry(port, "/hams/ready", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/ready expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
+    if (http_get_with_retry(port, "/hams/startup", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/startup expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
+    if (http_get_with_retry(port, "/hams/metrics", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/metrics expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    if (strstr(resp, "sample_c_up 1") == NULL) {
+        fprintf(stderr, "GET /hams/metrics missing custom metric 'sample_c_up 1'\n");
+        rc = 8;
+        goto cleanup;
+    }
+    if (atomic_load(&g_prometheus_free_count) < 1) {
+        fprintf(stderr, "expected c_prometheus_free to be invoked at least once\n");
+        rc = 8;
+        goto cleanup;
+    }
+
+    // Disabling the manual probe must flip /hams/alive to 503.
+    if (probe_manual_disable(manual) != 1 || probe_manual_check(manual) != 0) {
+        print_last_error("probe_manual_disable failed");
+        rc = 8;
+        goto cleanup;
+    }
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 503) {
+        fprintf(stderr, "GET /hams/alive after disable expected 503, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
+    // Toggling back on restores 200.
+    if (probe_manual_toggle(manual) != 1 || probe_manual_check(manual) != 1) {
+        print_last_error("probe_manual_toggle failed");
+        rc = 8;
+        goto cleanup;
+    }
     if (probe_kick_kick(kick) != 1) {
         print_last_error("probe_kick_kick failed");
+        rc = 8;
+        goto cleanup;
+    }
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/alive after toggle expected 200, got %d\n", status);
         rc = 8;
         goto cleanup;
     }
@@ -234,8 +412,15 @@ cleanup:
         rc = rc == 0 ? 13 : rc;
     }
 
+    if (rc == 0 && atomic_load(&g_log_count) < 1) {
+        fprintf(stderr, "expected ffi-log2 to forward at least one log record\n");
+        rc = 14;
+    }
+
     if (rc == 0) {
-        printf("DONE\n");
+        printf("DONE (forwarded %d logs, freed %d prometheus buffers)\n",
+               atomic_load(&g_log_count),
+               atomic_load(&g_prometheus_free_count));
     }
     return rc;
 }

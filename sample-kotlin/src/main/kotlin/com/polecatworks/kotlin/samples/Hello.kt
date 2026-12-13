@@ -1,27 +1,15 @@
 package com.polecatworks.kotlin.samples
 
 import MyJava
-import com.sun.jna.Native
 
-fun main(args: Array<String>) {
+fun main() {
     println("Starting Kotlin HaMS sample")
 
-    val myHamsForeign = HamsForeign()
-    myHamsForeign.checkMeOut()
+    val hamsLib = CHams.load()
+    HamsLogger.init(hamsLib)
 
-    val myJava = MyJava()
-    myJava.howdy()
-
-    val hamsLib = Native.load("hams", CHams::class.java)
-
-    val versionPtr = hamsLib.hams_version()
-    if (versionPtr != null) {
-        try {
-            println("JNA libhams version: ${versionPtr.getString(0)}")
-        } finally {
-            hamsLib.hams_version_free(versionPtr)
-        }
-    }
+    MyJava().howdy(hamsLib)
+    println("Kotlin JNA libhams version: ${hamsLib.readVersion()}")
 
     val hams = hamsLib.hams_new("sample-kotlin", "0.1.0", "127.0.0.1:18090", true)
         ?: error("hams_new failed: ${hamsLib.readLastError()}")
