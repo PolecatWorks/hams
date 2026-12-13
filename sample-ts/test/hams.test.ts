@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import net from 'node:net';
 import test from 'node:test';
 import {
     Hams,
@@ -10,38 +9,7 @@ import {
     type LogRecord,
 } from '../src/hams';
 
-function getFreePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const srv = net.createServer();
-        srv.unref();
-        srv.on('error', reject);
-        srv.listen(0, '127.0.0.1', () => {
-            const addr = srv.address();
-            if (!addr || typeof addr === 'string') {
-                srv.close(() => reject(new Error('failed to allocate ephemeral port')));
-                return;
-            }
-            const port = addr.port;
-            srv.close((err) => (err ? reject(err) : resolve(port)));
-        });
-    });
-}
-
-async function waitForServer(url: string, timeoutMs = 5000): Promise<Response> {
-    const deadline = Date.now() + timeoutMs;
-    let lastError: unknown;
-    while (Date.now() < deadline) {
-        try {
-            return await fetch(url);
-        } catch (err) {
-            lastError = err;
-            await new Promise((r) => setTimeout(r, 50));
-        }
-    }
-    throw new Error(`Timed out waiting for ${url}: ${String(lastError)}`);
-}
-
-test('libhams version, error forwarding, logging, probes, and HTTP endpoints work end-to-end from TypeScript', async () => {
+test('libhams version, error forwarding, logging, probes, dynamic bind, and graceful drain work end-to-end from TypeScript', async () => {
     const logs: LogRecord[] = [];
     initLogger((record) => {
         logs.push(record);
@@ -56,13 +24,14 @@ test('libhams version, error forwarding, logging, probes, and HTTP endpoints wor
         /hams_new failed: .+/,
     );
 
-    const port = await getFreePort();
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const hams = new Hams('sample-ts-test', '0.1.0', `127.0.0.1:${port}`, true);
+    const hams = new Hams('sample-ts-test', '0.1.0', '127.0.0.1:0', true);
     const manual = new ManualProbe('ts_manual', false);
     const kick = new KickProbe('ts_kick', 5000);
 
     try {
+        assert.equal(hams.boundPort(), null);
+        assert.equal(hams.isDraining(), false);
+
         assert.equal(manual.check(), false);
         manual.enable();
         assert.equal(manual.check(), true);
@@ -73,10 +42,15 @@ test('libhams version, error forwarding, logging, probes, and HTTP endpoints wor
         hams.insertAlive(kick.boxed());
 
         kick.kick();
-        hams.start();
+        await hams.start();
 
-        // /hams/alive -> 200 when manual enabled & kick fresh
-        const aliveOk = await waitForServer(`${baseUrl}/hams/alive`);
+        // Synchronous bind guarantees boundPort is immediately available and listening
+        const port = hams.boundPort();
+        assert.ok(port !== null && port > 0 && port <= 65535);
+        const baseUrl = `http://127.0.0.1:${port}`;
+
+        // /hams/alive -> 200 immediately (no polling/sleep needed)
+        const aliveOk = await fetch(`${baseUrl}/hams/alive`);
         assert.equal(aliveOk.status, 200);
         const aliveJson = (await aliveOk.json()) as { valid: boolean };
         assert.equal(aliveJson.valid, true);
@@ -99,8 +73,20 @@ test('libhams version, error forwarding, logging, probes, and HTTP endpoints wor
         kick.kick();
         const aliveRecovered = await fetch(`${baseUrl}/hams/alive`);
         assert.equal(aliveRecovered.status, 200);
+
+        // Kubernetes preStop (/hams/shutdown) enters Draining: /hams/ready -> 503, /hams/alive -> 200
+        const shutdownResp = await fetch(`${baseUrl}/hams/shutdown`);
+        assert.equal(shutdownResp.status, 200);
+        assert.equal(hams.isDraining(), true);
+
+        const readyDraining = await fetch(`${baseUrl}/hams/ready`);
+        assert.equal(readyDraining.status, 503);
+        const aliveDraining = await fetch(`${baseUrl}/hams/alive`);
+        assert.equal(aliveDraining.status, 200);
     } finally {
         await hams.stop();
+        assert.equal(hams.boundPort(), null);
+        assert.equal(hams.isDraining(), false);
         kick.free();
         manual.free();
         await hams.free();

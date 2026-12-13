@@ -181,6 +181,46 @@ impl Hams {
         Ok(())
     }
 
+    /// Transition a running HaMS instance into `Draining` (readiness returns `503`, liveness
+    /// remains active, and the registered shutdown callback/cancellation token fires at most once).
+    pub fn drain(&self) -> Result<(), HamsError> {
+        // SAFETY: `self.c` is a valid pointer managed by Hams struct.
+        let retval = unsafe { ffi::hams_drain(self.c) };
+        if retval == FFIEnum::NotRunning as i32 {
+            unsafe { ffi::hams_clear_last_error() };
+            return Err(HamsError::NotRunning);
+        }
+        if retval != FFIEnum::Success as i32 {
+            return Err(last_ffi_error("Failed to drain HaMS"));
+        }
+        Ok(())
+    }
+
+    /// Return `true` if HaMS is currently in the graceful traffic-drain state.
+    pub fn is_draining(&self) -> Result<bool, HamsError> {
+        // SAFETY: `self.c` is a valid pointer managed by Hams struct.
+        let retval = unsafe { ffi::hams_is_draining(self.c) };
+        if retval < 0 {
+            return Err(last_ffi_error("Failed to query draining state"));
+        }
+        Ok(retval == 1)
+    }
+
+    /// Return the actual bound TCP port while running or draining (`Some(port)`), or `None` when stopped.
+    pub fn bound_port(&self) -> Result<Option<u16>, HamsError> {
+        // SAFETY: `self.c` is a valid pointer managed by Hams struct.
+        let retval = unsafe { ffi::hams_bound_port(self.c) };
+        if retval < 0 {
+            return Err(last_ffi_error("Failed to query bound port"));
+        }
+        if retval == 0 {
+            return Ok(None);
+        }
+        u16::try_from(retval)
+            .map(Some)
+            .map_err(|_| HamsError::Message(format!("Invalid bound port from FFI: {retval}")))
+    }
+
     /// Register a safe Rust closure producing Prometheus text-format metrics.
     ///
     /// Calling this method again safely replaces and drops any previously registered closure.
@@ -584,24 +624,19 @@ mod tests {
     }
 
     #[test]
-    fn test_ffi_error_forwarded_on_double_start() {
+    fn test_typed_already_running_on_double_start() {
         let ct = CancellationToken::new();
         let config = config::HamsConfig {
-            address: "127.0.0.1:18094".parse().unwrap(),
+            address: "127.0.0.1:0".parse().unwrap(),
             ..config::HamsConfig::default()
         };
         let hams = Hams::new(ct, &config).unwrap();
         hams.start().unwrap();
         let err = hams.start().unwrap_err();
-        match err {
-            crate::hamserror::HamsError::FfiError(msg) => {
-                assert!(
-                    msg.contains("AlreadyRunning"),
-                    "Expected AlreadyRunning diagnostic, got: {msg}"
-                );
-            }
-            other => panic!("Expected HamsError::FfiError, got {other:?}"),
-        }
+        assert!(
+            matches!(err, crate::hamserror::HamsError::AlreadyRunning),
+            "Expected HamsError::AlreadyRunning, got {err:?}"
+        );
         hams.stop().unwrap();
     }
 
@@ -760,5 +795,78 @@ mod tests {
         );
 
         hams.stop().unwrap();
+    }
+
+    #[test]
+    fn test_bound_port_synchronous_bind_and_drain_lifecycle() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let ct = CancellationToken::new();
+        let config = config::HamsConfig {
+            address: "127.0.0.1:0".parse().unwrap(),
+            name: "hamsrs_drain_test".to_string(),
+            version: "0.1.0".to_string(),
+            logging: false,
+        };
+        let hams = Hams::new(ct.clone(), &config).unwrap();
+
+        assert_eq!(hams.bound_port().unwrap(), None);
+        assert_eq!(hams.is_draining().unwrap(), false);
+        assert!(matches!(hams.drain(), Err(HamsError::NotRunning)));
+
+        hams.start().unwrap();
+        let port = hams
+            .bound_port()
+            .unwrap()
+            .expect("bound_port must be Some immediately after start()");
+        assert!(port > 0);
+        assert!(matches!(hams.start(), Err(HamsError::AlreadyRunning)));
+
+        let http_get = |path: &str| -> String {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            buf
+        };
+
+        assert!(http_get("/hams/ready").contains("200 OK"));
+        assert!(!ct.is_cancelled());
+
+        // Trigger drain via Kubernetes preStop endpoint
+        assert!(http_get("/hams/shutdown").contains("200 OK"));
+        assert!(ct.is_cancelled());
+        assert_eq!(hams.is_draining().unwrap(), true);
+        assert!(http_get("/hams/ready").contains("503 Service Unavailable"));
+        assert!(http_get("/hams/alive").contains("200 OK"));
+
+        // Stop cleanly from Draining
+        hams.stop().unwrap();
+        assert_eq!(hams.bound_port().unwrap(), None);
+        assert_eq!(hams.is_draining().unwrap(), false);
+
+        // Synchronous bind failure forwards detailed FFI error
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_cfg = config::HamsConfig {
+            address: blocker.local_addr().unwrap(),
+            name: "hamsrs_bind_fail".to_string(),
+            version: "0.1.0".to_string(),
+            logging: false,
+        };
+        let hams_fail = Hams::new(CancellationToken::new(), &occupied_cfg).unwrap();
+        let err = hams_fail
+            .start()
+            .expect_err("start() must fail synchronously on occupied port");
+        assert!(
+            matches!(err, HamsError::FfiError(_)),
+            "expected FfiError on bind conflict, got: {err:?}"
+        );
+        assert_eq!(hams_fail.bound_port().unwrap(), None);
     }
 }

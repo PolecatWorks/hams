@@ -131,12 +131,12 @@ pub fn hams_service(
         .and_then(handlers::check_verbose_handler);
 
     let ready = warp::path("ready")
-        .and(with_healthcheck(hams.ready.clone()))
-        .and_then(handlers::check_handler);
+        .and(with_hams(hams.clone()))
+        .and_then(handlers::ready_handler);
 
     let ready_verbose = warp::path("ready_verbose")
-        .and(with_healthcheck(hams.ready.clone()))
-        .and_then(handlers::check_verbose_handler);
+        .and(with_hams(hams.clone()))
+        .and_then(handlers::ready_verbose_handler);
 
     let startup = warp::path("startup")
         .and(with_healthcheck(hams.startup.clone()))
@@ -184,7 +184,7 @@ fn with_hams(
 
 mod handlers {
     use super::Hams;
-    use crate::{error::HamsError, hams::check::HealthCheck};
+    use crate::{error::HamsError, hams::check::HealthCheck, probe::HealthProbeResult};
     use log::{error, info};
     use serde::Serialize;
     use std::time::SystemTime;
@@ -210,21 +210,54 @@ mod handlers {
         Ok(warp::reply::json(&version_reply))
     }
 
-    /// Handler for shutdown endpoint
+    /// Handler for shutdown endpoint (transitions HaMS into Draining and fires shutdown callback once)
     pub async fn shutdown_handler(hams: Hams) -> Result<impl warp::Reply, Rejection> {
-        {
-            let cb_lock = hams
-                .shutdown_cb
-                .lock()
-                .map_err(|_e| warp::reject::custom(HamsError::PoisonError))?;
-
-            Hams::call_shutdown_callback(cb_lock.as_ref()).map_err(warp::reject::custom)?;
-        }
-
+        hams.trigger_drain().map_err(warp::reject::custom)?;
         version(hams).await
     }
 
-    /// Handler for alive endpoint
+    /// Handler for ready endpoint (forces 503 when draining)
+    pub async fn ready_handler(hams: Hams) -> Result<impl warp::Reply, Rejection> {
+        let mut health_check = hams.ready.check(SystemTime::now()).await;
+        if hams.is_draining() {
+            health_check.valid = false;
+        }
+        let valid = health_check.valid;
+        Ok(warp::reply::with_status(
+            health_check,
+            if valid {
+                warp::http::StatusCode::OK
+            } else {
+                warp::http::StatusCode::SERVICE_UNAVAILABLE
+            },
+        ))
+    }
+
+    /// Handler for ready_verbose endpoint (forces 503 and appends draining detail when draining)
+    pub async fn ready_verbose_handler(hams: Hams) -> Result<impl warp::Reply, Rejection> {
+        let mut health_check = hams.ready.check_verbose(SystemTime::now()).await;
+        if hams.is_draining() {
+            health_check.valid = false;
+            health_check
+                .details
+                .get_or_insert_with(Vec::new)
+                .push(HealthProbeResult {
+                    name: "draining".to_string(),
+                    valid: false,
+                });
+        }
+        let valid = health_check.valid;
+        Ok(warp::reply::with_status(
+            health_check,
+            if valid {
+                warp::http::StatusCode::OK
+            } else {
+                warp::http::StatusCode::SERVICE_UNAVAILABLE
+            },
+        ))
+    }
+
+    /// Handler for alive/startup endpoints
     pub async fn check_handler(check: HealthCheck) -> Result<impl warp::Reply, Rejection> {
         let health_check = check.check(SystemTime::now()).await;
 
@@ -239,7 +272,7 @@ mod handlers {
         ))
     }
 
-    /// Handler for alive endpoint
+    /// Handler for verbose alive/startup endpoints
     pub async fn check_verbose_handler(check: HealthCheck) -> Result<impl warp::Reply, Rejection> {
         let health_check = check.check_verbose(SystemTime::now()).await;
 

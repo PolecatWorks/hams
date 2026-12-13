@@ -47,6 +47,19 @@ flowchart TB
     LogBridge -.->|"enabled / log / flush"| Consumers
 ```
 
+### Lifecycle State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> Running: hams_start() [preflights + startup tasks + TCP bind succeed]
+    Stopped --> Stopped: hams_start() fails [error returned synchronously, last_error set]
+    Running --> Draining: /hams/shutdown, OS signal, or hams_drain() [ready -> 503, callback once]
+    Draining --> Draining: duplicate /hams/shutdown, signal, or hams_drain() [idempotent]
+    Draining --> Stopped: hams_stop() [stops HTTP server, runs shutdown tasks, joins thread]
+    Running --> Stopped: hams_stop() [drains, callback once, stops HTTP server & tasks]
+```
+
 ---
 
 ## 1. C-ABI Export Surface & Ownership Rules
@@ -76,9 +89,12 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 | `hams_logger_init(param: LogParam) -> i32` | Initializes global `ffi-log2` logger once; copies `LogParam` function pointers. |
 | `hams_new(name, version, address, logging) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. |
 | `hams_free(ptr: *mut Hams) -> i32` | Reclaims `Box<Hams>` and drops it. Pointer must not be used afterward. |
-| `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, binds Warp HTTP server, and attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`). |
-| `hams_stop(ptr: *mut Hams) -> i32` | Cancels internal `CancellationToken`, joins the background thread, triggers shutdown callback, runs shutdown tasks/checks, and returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). |
-| `hams_register_shutdown(ptr, cb, state) -> i32` | Stores `extern "C" fn(*mut c_void)` and opaque `state` pointer; caller guarantees `state` stays valid until `hams_deregister_shutdown` or `hams_free`. |
+| `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, **synchronously binds** the Warp HTTP listener on `address`, attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`), and waits until binding succeeds or fails before returning `FFIEnum::Success` (`1`) or an error code (with thread-local last error populated). |
+| `hams_drain(ptr: *mut Hams) -> i32` | Programmatically transitions a running HaMS instance into the `Draining` state (idempotent): `/hams/ready` and `/hams/ready_verbose` immediately return `503 Service Unavailable`, `/hams/alive` stays active, and the registered host shutdown callback is invoked at most once per lifecycle. Returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). |
+| `hams_is_draining(ptr: *mut Hams) -> i32` | Returns `1` if the HaMS instance is currently draining, `0` if not draining, or `< 0` on null pointer / error. |
+| `hams_bound_port(ptr: *mut Hams) -> i32` | Returns the bound TCP port (`1..=65535`) while running or draining (including OS-assigned ephemeral ports when configured with `:0`), `0` when stopped/unbound, or `< 0` on null pointer / error. |
+| `hams_stop(ptr: *mut Hams) -> i32` | Marks draining, invokes the host shutdown callback if not yet triggered, cancels the internal server token, gracefully stops the HTTP server, runs shutdown tasks/checks, joins the background thread, clears bound port state, and returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). Succeeds cleanly from either `Running` or `Draining`. |
+| `hams_register_shutdown(ptr, cb, state) -> i32` | Stores `extern "C" fn(*mut c_void)` and opaque `state` pointer; caller guarantees `state` stays valid until `hams_deregister_shutdown` or `hams_free`. Invoked at most once per start/stop lifecycle. |
 | `hams_deregister_shutdown(ptr) -> i32` | Clears registered shutdown callback. |
 | `hams_register_prometheus(ptr, cb, cb_free, state) -> i32` | Stores `cb(state) -> *mut c_char` and `cb_free(*mut c_char)`; on each `/hams/metrics` scrape, HaMS copies the returned C string and immediately invokes `cb_free`. |
 | `hams_deregister_prometheus(ptr) -> i32` | Clears registered Prometheus metrics callback. |
@@ -123,21 +139,21 @@ Probes implement `HealthProbe: Sync + Send` using `#[thin_trait_object]`, erasin
 
 ## 3. Embedded HTTP Operational API Contract
 
-Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`). All routes are mounted under `/hams`:
+Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; port `0` binds an OS-assigned ephemeral port queryable via `hams_bound_port`). All routes are mounted under `/hams`:
 
 | Method & Path | Response Content-Type | Success (`200 OK`) | Failure / Degraded |
 | :--- | :--- | :--- | :--- |
-| `GET /hams/alive` | `application/json` | `{"name":"alive","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
+| `GET /hams/alive` | `application/json` | `{"name":"alive","valid":true}` (remains `200` while draining if alive probes pass) | `503 Service Unavailable` (`"valid":false`) |
 | `GET /hams/alive_verbose` | `application/json` | `{"name":"alive","valid":true,"details":[{"name":"...","valid":true}]}` | `503 Service Unavailable` with per-probe `details` |
-| `GET /hams/ready` | `application/json` | `{"name":"ready","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
-| `GET /hams/ready_verbose` | `application/json` | `{"name":"ready","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` |
+| `GET /hams/ready` | `application/json` | `{"name":"ready","valid":true}` (only when not draining and all ready probes pass) | `503 Service Unavailable` (`"valid":false`, including during `Draining`) |
+| `GET /hams/ready_verbose` | `application/json` | `{"name":"ready","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` (includes `{"name":"draining","valid":false}` when draining) |
 | `GET /hams/startup` | `application/json` | `{"name":"startup","valid":true}` | `503 Service Unavailable` (`"valid":false`) |
 | `GET /hams/startup_verbose` | `application/json` | `{"name":"startup","valid":true,"details":[...]}` | `503 Service Unavailable` with per-probe `details` |
 | `GET /hams/version` | `application/json` | `{"name":"<app>","version":"<app_ver>","hams_name":"hams","hams_version":"<ver>"}` | `500` on internal error |
 | `GET /hams/metrics` | `text/plain; version=0.0.4` | Prometheus text from host callback (or `"No metrics registered"`) | `500` on lock/response failure |
-| `POST /hams/shutdown` | `application/json` | Triggers host shutdown callback and returns version payload | `500` on callback/lock failure |
+| `GET` / `POST /hams/shutdown` | `application/json` | Transitions HaMS into `Draining` (readiness → `503`, liveness remains active), triggers host shutdown callback at most once, and returns version payload | `500` on callback/lock failure |
 
-*(Note: `shutdown` currently matches any HTTP method on `/hams/shutdown` in `hams/src/hams/webservice.rs`, though `POST /hams/shutdown` is the documented convention and Kubernetes `preStop` HTTP hooks issue `GET`.)*
+*(Note: `/hams/shutdown` accepts both `GET`—used by Kubernetes `preStop.httpGet`—and `POST`.)*
 
 ---
 
@@ -156,5 +172,6 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`). A
 - **Resolved in [Spec 01](../specs/01-ffi-signature-and-memory-safety-spec.md)**: `probe_manual_enable` arity, `hams_version`/`hams_register_prometheus` pointer mutability, `probe_free` thin-trait-object deallocation, `probe_manual_new` invalid UTF-8 null return, `FFIEnum` parity, and `hamsrs::Hams` `CancellationToken` `Drop` cleanup.
 - **Resolved in [Spec 02](../specs/02-kick-probe-monotonic-ms-spec.md)**: Upgraded `probe_kick_new` to `margin_ms: u64` with monotonic `Instant` deadline tracking inside `Kick`.
 - **Resolved in [Spec 03](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)**: Exported `hams_last_error_length`, `hams_last_error_message`, and `hams_clear_last_error` across `libhams`, removed the split-brain `hams` rlib dependency from `hamsrs/Cargo.toml`, forwarded FFI diagnostics into `HamsError::FfiError`, and replaced `hamsrs::Hams::register_prometheus` with a safe, panic/NUL-contained Rust closure wrapper (`Fn() -> String + Send + Sync + 'static`).
+- **Resolved in [Spec 06](../specs/06-graceful-drain-and-synchronous-bind-spec.md)**: Implemented the 3-state `Stopped → Running → Draining → Stopped` lifecycle with synchronous `TcpListener::bind` startup verification, at-most-once host shutdown callbacks, HTTP draining (`/hams/ready` → `503` while `/hams/alive` stays `200`), and additive `hams_drain`, `hams_is_draining`, and `hams_bound_port` C-API exports + safe `hamsrs` wrappers.
 
 *No open C-ABI contract discrepancies remain in the current baseline.*

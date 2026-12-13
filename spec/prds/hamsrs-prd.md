@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)
+- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md), [06-graceful-drain-and-synchronous-bind-spec.md](../specs/06-graceful-drain-and-synchronous-bind-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]
@@ -44,8 +44,10 @@ sequenceDiagram
     Dev->>Wrapper: Register probes, startup/shutdown tasks & metrics provider
     Wrapper->>SharedLib: Transfer boxed probes & register callbacks safely
     Dev->>Wrapper: Start HaMS
-    SharedLib-->>Dev: Cancel token automatically when OS signal or HTTP shutdown fires
-    Dev->>Wrapper: Drain main service & call stop
+    Wrapper->>SharedLib: Run startup gates & bind listener synchronously
+    SharedLib-->>Dev: Start succeeded (bound port queryable)
+    SharedLib-->>Dev: Enter draining (readiness -> 503) & cancel token once when signal or HTTP shutdown fires
+    Dev->>Wrapper: Drain main service while HaMS keeps liveness active, then call stop
     Dev->>Wrapper: Drop HaMS & probe handles (automatic RAII cleanup)
     Wrapper->>SharedLib: Free underlying native resources automatically
 ```
@@ -54,7 +56,8 @@ sequenceDiagram
 - **Memory-Safe RAII Resource Management**: Encapsulates every native HaMS and probe handle inside safe Rust abstractions that automatically release underlying shared-library memory when dropped, eliminating manual free calls and preventing leaks or double-frees.
 - **Thread-Safe Shared Probe Handles**: Probe handles are cheaply cloneable and safely shareable across threads and async tasks, enabling background workers to toggle readiness flags or kick watchdog timers without manual synchronization boilerplate.
 - **Idiomatic Configuration & Builder Experience**: Supports both deserialization from standard application configuration files (such as YAML) and a fluent builder pattern with sensible operational defaults.
-- **Native Async Shutdown Coordination**: Accepts a standard async cancellation token during initialization and automatically wires HaMS's shutdown hook to cancel that token whenever an OS termination signal or HTTP shutdown trigger occurs, allowing the host's main web server and background tasks to shut down gracefully.
+- **Synchronous Startup & Bound Port Discovery**: Surfaces startup-gate and socket-bind failures synchronously from start, and lets host services query the actual bound operational port (including OS-assigned ephemeral ports).
+- **Native Async Shutdown & Graceful Drain Coordination**: Accepts a standard async cancellation token during initialization and automatically wires HaMS's shutdown hook to cancel that token once whenever an OS termination signal, HTTP shutdown trigger, or programmatic drain call occurs—allowing the host's main web server to drain traffic while HaMS advertises unready (`503`) and alive (`200`) until the host calls stop.
 - **Full Probe Suite + Custom Rust Probes**: Exposes safe wrappers for all built-in probes (Manual, Kick, HTTP, DNS, TCP) alongside an extensible custom probe abstraction so Rust services can express application-specific health checks cleanly.
 - **One-Line Host Logging Bridge**: Provides a safe initializer that connects the host Rust application's active logger to the shared library so all HaMS logs appear seamlessly in the host's log output.
 - **Typed Error Propagation**: Translates C-API status codes, null returns, and string-conversion failures into structured Rust error values suitable for standard `?` propagation.

@@ -77,6 +77,9 @@ const raw = {
     hams_new: lib.func('void * hams_new(const char *, const char *, const char *, bool)'),
     hams_free: lib.func('int32_t hams_free(void *)'),
     hams_start: lib.func('int32_t hams_start(void *)'),
+    hams_drain: lib.func('int32_t hams_drain(void *)'),
+    hams_is_draining: lib.func('int32_t hams_is_draining(void *)'),
+    hams_bound_port: lib.func('int32_t hams_bound_port(void *)'),
     hams_stop: lib.func('int32_t hams_stop(void *)'),
     hams_alive_insert: lib.func('int32_t hams_alive_insert(void *, void *)'),
     hams_ready_insert: lib.func('int32_t hams_ready_insert(void *, void *)'),
@@ -313,11 +316,46 @@ export class Hams {
         }
     }
 
-    start(): void {
-        if (raw.hams_start(this.ptr) !== 1) {
+    /**
+     * Start HaMS asynchronously so the Node.js event loop stays unblocked to service
+     * cross-thread ffi-log2 callbacks emitted by the background Tokio thread while binding.
+     */
+    async start(): Promise<void> {
+        const rc = await new Promise<number>((resolve, reject) => {
+            raw.hams_start.async(this.ptr, (err: Error | null, res: number) => {
+                if (err) {
+                    reject(err);
+                } else {
+                    resolve(res);
+                }
+            });
+        });
+        if (rc !== 1) {
             throw new Error(`hams_start failed: ${readLastError()}`);
         }
         this.started = true;
+    }
+
+    drain(): void {
+        if (raw.hams_drain(this.ptr) !== 1) {
+            throw new Error(`hams_drain failed: ${readLastError()}`);
+        }
+    }
+
+    isDraining(): boolean {
+        const rc: number = raw.hams_is_draining(this.ptr);
+        if (rc < 0) {
+            throw new Error(`hams_is_draining failed: ${readLastError()}`);
+        }
+        return rc === 1;
+    }
+
+    boundPort(): number | null {
+        const rc: number = raw.hams_bound_port(this.ptr);
+        if (rc < 0) {
+            throw new Error(`hams_bound_port failed: ${readLastError()}`);
+        }
+        return rc === 0 ? null : rc;
     }
 
     /**

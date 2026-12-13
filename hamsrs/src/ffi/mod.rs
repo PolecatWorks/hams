@@ -70,6 +70,9 @@ unsafe extern "C" {
     ) -> *mut Hams;
     pub fn hams_free(hams: *mut Hams) -> i32;
     pub fn hams_start(hams: *mut Hams) -> i32;
+    pub fn hams_drain(hams: *mut Hams) -> i32;
+    pub fn hams_is_draining(hams: *mut Hams) -> i32;
+    pub fn hams_bound_port(hams: *mut Hams) -> i32;
     pub fn hams_stop(hams: *mut Hams) -> i32;
 
     pub fn hams_register_shutdown(

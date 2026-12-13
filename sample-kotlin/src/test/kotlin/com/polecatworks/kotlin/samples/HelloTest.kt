@@ -4,7 +4,6 @@ import MyJava
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import org.junit.Test
-import java.net.ServerSocket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -18,34 +17,17 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HelloTest {
-    private fun allocateFreePort(): Int =
-        ServerSocket(0).use { it.localPort }
-
-    private fun waitForHttpGet(
-        client: HttpClient,
-        url: String,
-        timeoutMs: Long = 5_000L,
-    ): HttpResponse<String> {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        var lastError: Throwable? = null
+    private fun httpGet(client: HttpClient, url: String): HttpResponse<String> {
         val request = HttpRequest.newBuilder()
             .uri(URI.create(url))
             .timeout(Duration.ofSeconds(2))
             .GET()
             .build()
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                return client.send(request, HttpResponse.BodyHandlers.ofString())
-            } catch (ex: Exception) {
-                lastError = ex
-                Thread.sleep(50)
-            }
-        }
-        throw AssertionError("Timed out waiting for $url", lastError)
+        return client.send(request, HttpResponse.BodyHandlers.ofString())
     }
 
     @Test
-    fun endToEndLibraryLifecycleProbesLoggingAndPrometheus() {
+    fun endToEndLibraryLifecycleProbesLoggingPrometheusAndDrain() {
         val hamsLib = CHams.load()
         val capturedLogs = CopyOnWriteArrayList<HamsLogEntry>()
         HamsLogger.init(hamsLib) { entry -> capturedLogs.add(entry) }
@@ -62,11 +44,11 @@ class HelloTest {
         val lastErr = hamsLib.readLastError()
         assertTrue(lastErr.isNotBlank(), "expected non-empty FFI last error after invalid hams_new")
 
-        // 3. Full lifecycle + probes + Prometheus callback + live HTTP checks
-        val port = allocateFreePort()
-        val baseUrl = "http://127.0.0.1:$port"
-        val hams = hamsLib.hams_new("sample-kotlin-test", "0.1.0", "127.0.0.1:$port", true)
+        // 3. Full lifecycle + ephemeral :0 bind + probes + Prometheus + graceful drain
+        val hams = hamsLib.hams_new("sample-kotlin-test", "0.1.0", "127.0.0.1:0", true)
         assertNotNull(hams, "hams_new failed: ${hamsLib.readLastError()}")
+        assertEquals(0, hamsLib.hams_bound_port(hams))
+        assertEquals(0, hamsLib.hams_is_draining(hams))
 
         val prometheusFreeCount = AtomicInteger(0)
         val prometheusCb = PrometheusCallback { _ ->
@@ -109,20 +91,20 @@ class HelloTest {
             assertEquals(1, hamsLib.hams_start(hams))
             started = true
 
+            // Synchronous bind guarantees bound_port is immediately populated and listening
+            val port = hamsLib.hams_bound_port(hams)
+            assertTrue(port in 1..65535, "expected valid bound port, got $port")
+            val baseUrl = "http://127.0.0.1:$port"
+
             val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
 
-            // /hams/alive, /hams/ready, /hams/startup -> 200
-            val aliveOk = waitForHttpGet(http, "$baseUrl/hams/alive")
-            assertEquals(200, aliveOk.statusCode())
-
-            val readyOk = waitForHttpGet(http, "$baseUrl/hams/ready")
-            assertEquals(200, readyOk.statusCode())
-
-            val startupOk = waitForHttpGet(http, "$baseUrl/hams/startup")
-            assertEquals(200, startupOk.statusCode())
+            // /hams/alive, /hams/ready, /hams/startup -> 200 immediately (no retry loop needed)
+            assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
+            assertEquals(200, httpGet(http, "$baseUrl/hams/ready").statusCode())
+            assertEquals(200, httpGet(http, "$baseUrl/hams/startup").statusCode())
 
             // /hams/metrics invokes JVM Prometheus callback and frees native allocation
-            val metricsResp = waitForHttpGet(http, "$baseUrl/hams/metrics")
+            val metricsResp = httpGet(http, "$baseUrl/hams/metrics")
             assertEquals(200, metricsResp.statusCode())
             assertTrue(
                 metricsResp.body().contains("sample_kotlin_up 1"),
@@ -136,18 +118,24 @@ class HelloTest {
             // Disabling manual probe flips /hams/alive to 503
             assertEquals(1, hamsLib.probe_manual_disable(manual))
             assertEquals(0, hamsLib.probe_manual_check(manual))
-            val aliveFail = waitForHttpGet(http, "$baseUrl/hams/alive")
-            assertEquals(503, aliveFail.statusCode())
+            assertEquals(503, httpGet(http, "$baseUrl/hams/alive").statusCode())
 
             // Toggling back on restores 200
             assertEquals(1, hamsLib.probe_manual_toggle(manual))
             assertEquals(1, hamsLib.probe_manual_check(manual))
             assertEquals(1, hamsLib.probe_kick_kick(kick))
-            val aliveRecovered = waitForHttpGet(http, "$baseUrl/hams/alive")
-            assertEquals(200, aliveRecovered.statusCode())
+            assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
+
+            // Kubernetes preStop (/hams/shutdown) enters Draining: /hams/ready -> 503, /hams/alive -> 200
+            assertEquals(200, httpGet(http, "$baseUrl/hams/shutdown").statusCode())
+            assertEquals(1, hamsLib.hams_is_draining(hams))
+            assertEquals(503, httpGet(http, "$baseUrl/hams/ready").statusCode())
+            assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
         } finally {
             if (started) {
                 assertEquals(1, hamsLib.hams_stop(hams))
+                assertEquals(0, hamsLib.hams_bound_port(hams))
+                assertEquals(0, hamsLib.hams_is_draining(hams))
             }
             if (prometheusRegistered) {
                 assertEquals(1, hamsLib.hams_deregister_prometheus(hams))
