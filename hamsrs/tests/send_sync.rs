@@ -18,7 +18,7 @@ fn test_manual_probe_send_sync() {
 
     handle.join().unwrap();
 
-    assert_eq!(probe.check().unwrap(), false);
+    assert!(!probe.check().unwrap());
 }
 
 #[test]

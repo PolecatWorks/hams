@@ -37,3 +37,6 @@ RUN cargo build --release -p hams
 # https://github.com/GoogleContainerTools/distroless
 FROM scratch AS runtime
 COPY --from=build /app/target/release/libhams.so /usr/local/lib/
+COPY --from=build /app/hams/target/hams.h /usr/local/include/
+COPY --from=build /app/ffi-log2/target/ffi-log2.h /usr/local/include/
+COPY --from=build /app/hams/target/hams.pc /usr/local/lib/pkgconfig/

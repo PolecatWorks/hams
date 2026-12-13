@@ -2,7 +2,7 @@ use ffi_log2::LogParam;
 use libc::c_void;
 
 /// Opaque object representing HaMS objects.
-/// Low level API access to the CAPI based on Rustonomican book (https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs)
+/// Low level API access to the CAPI based on Rustonomican book (<https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs>)
 /// This is a zero-sized type, which is a type that has no values. This type is used to represent the opaque object.
 #[repr(C)]
 pub struct Hams {

@@ -17,7 +17,7 @@ use crate::{ffi, hamserror::HamsError};
 /// RAII wrapper around a heap-allocated FFI boxed probe pointer (`*mut ffi::BProbe`).
 ///
 /// Automatically frees the boxed probe via [`ffi::probe_free`] if dropped without
-/// transferring ownership to a HaMS tier or task list via [`BoxedProbe::into_raw`].
+/// transferring ownership to a HaMS tier or task list via `BoxedProbe::into_raw`.
 pub struct BoxedProbe {
     ptr: *mut ffi::BProbe,
 }

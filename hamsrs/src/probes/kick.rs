@@ -28,9 +28,9 @@ impl Drop for ProbeKickInner {
 }
 
 impl ProbeKickInner {
-    pub fn new<S: Into<String>>(name: S, margin: Duration) -> Result<ProbeKickInner, HamsError>
+    pub fn new<S>(name: S, margin: Duration) -> Result<ProbeKickInner, HamsError>
     where
-        S: std::fmt::Display,
+        S: Into<String> + std::fmt::Display,
     {
         info!("New KickHealthProbe: {name}");
         let c_name = std::ffi::CString::new(name.into())?;
@@ -77,9 +77,9 @@ impl Probe for ProbeKick {
 
 impl ProbeKick {
     /// Construct a new kick probe
-    pub fn new<S: Into<String>>(name: S, margin: Duration) -> Result<ProbeKick, HamsError>
+    pub fn new<S>(name: S, margin: Duration) -> Result<ProbeKick, HamsError>
     where
-        S: std::fmt::Display,
+        S: Into<String> + std::fmt::Display,
     {
         Ok(ProbeKick {
             inner: Arc::new(ProbeKickInner::new(name, margin)?),

@@ -35,6 +35,8 @@ jobs:
         with:
           filters: |
             backend:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
               - 'hams/**'
               - 'hamsrs/**'
               - 'ffi-log2/**'
