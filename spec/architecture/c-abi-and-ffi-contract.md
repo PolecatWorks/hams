@@ -32,6 +32,8 @@ flowchart TB
         PanicGate["ffi_helpers (null_pointer_check!, catch_panic!, last_error)"]
         LogBridge["ffi-log2 DLog -> Host LogParam Callbacks"]
         Core["hams::hams::Hams + Dedicated Tokio Runtime Thread"]
+        Registry["HealthCheck: RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>"]
+        Probes["Shared Async reqwest::Client + Native Async DNS/TCP + CustomProbe (spawn_blocking)"]
         Warp["Embedded Warp HTTP Server (/hams/*)"]
     end
 
@@ -43,8 +45,33 @@ flowchart TB
 
     Exports --> PanicGate --> Core
     Core --> Warp
+    Core --> Registry --> Probes
     Core --> LogBridge
     LogBridge -.->|"enabled / log / flush"| Consumers
+```
+
+### Probe Execution & Ownership Architecture
+
+```mermaid
+flowchart LR
+    subgraph Concrete["Concrete Probes (AsyncHealthProbe)"]
+        Manual["Manual (Arc<AtomicBool>, inline)"]
+        Kick["Kick (monotonic Instant, inline)"]
+        Http["HttpProbe (shared async reqwest::Client)"]
+        Dns["DnsProbe (tokio::net::lookup_host)"]
+        Tcp["TcpProbe (tokio::net::TcpStream::connect)"]
+        Custom["CustomProbe (Arc<CustomProbeInner>)"]
+    end
+
+    Boxed["BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)"]
+    Health["HealthCheck Registry\nRwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>"]
+    Snapshot["Snapshot Vec<Arc<dyn AsyncHealthProbe>>\n(drop read lock before join_all)"]
+    Worker["tokio::task::spawn_blocking\n(check_cb(state) -> Drop invokes free_state_cb once)"]
+
+    Manual & Kick & Http & Dns & Tcp & Custom --> Boxed
+    Boxed -->|"hams_*_insert / remove takes Box ownership"| Health
+    Health -->|"Brief read guard"| Snapshot
+    Custom -->|"Blocking host C callback"| Worker
 ```
 
 ### Lifecycle State Machine
@@ -87,7 +114,7 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 | `hams_version() -> *mut c_char` | Allocates owned `CString`; caller **must** release via `hams_version_free(ptr)`. |
 | `hams_version_free(ptr: *mut c_char)` | Frees string returned by `hams_version` (no-op on null). |
 | `hams_logger_init(param: LogParam) -> i32` | Initializes global `ffi-log2` logger once; copies `LogParam` function pointers. |
-| `hams_new(name, version, address, logging) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. |
+| `hams_new(name, version, address) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. *(Pre-1.0 cleanup removes the inert `logging: bool` argument and `HamsConfig::logging`; logging is configured solely via `hams_logger_init`.)* |
 | `hams_free(ptr: *mut Hams) -> i32` | Reclaims `Box<Hams>` and drops it. Pointer must not be used afterward. |
 | `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, **synchronously binds** the Warp HTTP listener on `address`, attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`), and waits until binding succeeds or fails before returning `FFIEnum::Success` (`1`) or an error code (with thread-local last error populated). |
 | `hams_drain(ptr: *mut Hams) -> i32` | Programmatically transitions a running HaMS instance into the `Draining` state (idempotent): `/hams/ready` and `/hams/ready_verbose` immediately return `503 Service Unavailable`, `/hams/alive` stays active, and the registered host shutdown callback is invoked at most once per lifecycle. Returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). |
@@ -104,11 +131,15 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 
 ### Polymorphic Probe Exports (`BoxedHealthProbe`)
 
-Probes implement `HealthProbe: Sync + Send` using `#[thin_trait_object]`, erasing concrete probe types into a single FFI-safe pointer (`*mut BoxedHealthProbe<'static>`):
-- `fn name(&self) -> *const c_char` — returns a borrowed pointer to the probe's internal `CString` (receiver must **not** free).
-- `fn check(&self, time: time_t) -> c_int` — returns `1` (healthy), `0` (unhealthy), or `-1` (error).
-- Inside `hams`, each `BoxedHealthProbe` is wrapped in `FFIProbe` (`Arc<BoxedHealthProbe<'static>>`) implementing `AsyncHealthProbe`, executing synchronous `check()` inside `tokio::task::spawn_blocking` so blocking network/FFI probes never stall the Tokio executor.
-- Probe identity for deduplication (`Hash` / `Eq` in `HealthCheck`'s `HashSet`) is strictly the probe's **name** (not pointer address).
+All probes implement `AsyncHealthProbe: Debug + Send + Sync` directly (`fn name(&self) -> &str` and `async fn check(&self, time: SystemTime) -> Result<bool, HamsError>`), and are erased across the C-ABI through an opaque `BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)` handle (eliminating `thin_trait_object` and `FFIProbe` across both `hams` and `hamsrs`):
+- **Opaque C Header Compatibility**: `BoxedHealthProbe` is a normal opaque Rust struct emitted by `cbindgen` as `typedef struct BoxedHealthProbe BoxedHealthProbe;`, preserving C source compatibility for all `probe_*_boxed`, `probe_free`, and `hams_*_insert`/`remove` functions.
+- **Tier Registry & Non-Blocking Snapshots**: `HealthCheck` stores probes in `Arc<std::sync::RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>>`, keyed strictly by probe name (`&str`). Health evaluations acquire a brief read lock to snapshot `Vec<Arc<dyn AsyncHealthProbe>>` and release the lock before `join_all`.
+- **Inline In-Memory Probes**: `Manual` (using lock-free `Arc<AtomicBool>`) and `Kick` (using monotonic `Instant`) evaluate inline with zero `spawn_blocking` hop.
+- **Native Async Network Probes**:
+  - `HttpProbe` consolidates the former blocking `http.rs` and unused `async_http.rs` into a single async `HttpProbe` sharing a process-wide connection-pooling `reqwest::Client` with per-request timeouts (dropping `reqwest/blocking`).
+  - `DnsProbe` evaluates asynchronously via `tokio::net::lookup_host`.
+  - `TcpProbe` validates address format (`host:port` / `SocketAddr`) syntactically at construction (zero blocking DNS resolution in constructors) and connects asynchronously via `tokio::time::timeout` + `tokio::net::TcpStream::connect`.
+- **Blocking Isolation for Custom Callbacks**: `CustomProbe` executes host `check_cb(state)` inside `tokio::task::spawn_blocking` so foreign blocking callbacks never stall the Tokio reactor.
 
 | Probe Family | Constructor / Mutators / Box / Free |
 | :--- | :--- |
@@ -117,11 +148,27 @@ Probes implement `HealthProbe: Sync + Send` using `#[thin_trait_object]`, erasin
 | **HTTP** | `probe_http_new(name, url, codes, codes_len)`, `probe_http_boxed`, `probe_http_free` |
 | **DNS** | `probe_dns_new(name, host)`, `probe_dns_boxed`, `probe_dns_free` |
 | **TCP** | `probe_tcp_new(name, addr, timeout_ms)`, `probe_tcp_boxed`, `probe_tcp_free` |
+| **Custom** | `probe_custom_new(name, check_cb, free_state_cb, state)`, `probe_custom_boxed`, `probe_custom_free` |
 | **Generic Boxed** | `probe_free(ptr: *mut BoxedHealthProbe)` (only needed if a boxed probe is *not* handed off to an insert/remove function) |
 
+#### Custom Host Probe Signatures & Ownership (`CustomProbe`)
+- **Signatures**:
+  - `probe_custom_new(name: *const c_char, check_cb: Option<extern "C" fn(*const c_void) -> i32>, free_state_cb: Option<extern "C" fn(*mut c_void)>, state: *mut c_void) -> *mut CustomProbe`
+  - `probe_custom_boxed(ptr: *mut CustomProbe) -> *mut BoxedHealthProbe`
+  - `probe_custom_free(ptr: *mut CustomProbe) -> i32`
+- **Callback Semantics**:
+  - `check_cb` is **required** (passing `NULL` returns `NULL` and populates thread-local last error). Return values: `1` = healthy, `0` = unhealthy, `< 0` = error (safely treated as unhealthy).
+  - `free_state_cb` is **optional** (may be `NULL` when host state requires no destructor).
+- **Failure Ownership Rule**: If `probe_custom_new` returns `NULL` (null `name`, null `check_cb`, or invalid UTF-8 / interior NUL in `name`), it does **not** take ownership of `state` and does **not** invoke `free_state_cb`.
+- **Success Ownership Rule**: `libhams` wraps the callback triple in `Arc<CustomProbeInner>`. Calling `probe_custom_free` only drops the caller's concrete handle reference; `free_state_cb(state)` runs **exactly once** when the final `Arc` (caller handle, all registered tier/task clones, and all in-flight `spawn_blocking` evaluations) is dropped.
+
 **Ownership Transfer Rule for Probe Registration**:
-- `probe_*_boxed(concrete_ptr)` clones the underlying `Arc`-backed probe handle and returns a **newly heap-allocated** `*mut BoxedHealthProbe<'static>`.
-- `hams_alive_insert`, `hams_alive_remove`, `hams_ready_insert`, `hams_ready_remove`, `hams_startup_insert`, `hams_startup_remove`, `hams_startup_task_insert`, and `hams_shutdown_task_insert` **always take ownership** of the passed `*mut BoxedHealthProbe<'static>` pointer and free/store it internally. Callers must **never** call `probe_free` on a pointer passed to these functions, and must call `probe_*_boxed` fresh for each registration or removal call.
+- `probe_*_boxed(concrete_ptr)` clones the underlying `Arc<dyn AsyncHealthProbe>` and returns a **newly heap-allocated** `*mut BoxedHealthProbe`.
+- `hams_alive_insert`, `hams_alive_remove`, `hams_ready_insert`, `hams_ready_remove`, `hams_startup_insert`, `hams_startup_remove`, `hams_startup_task_insert`, and `hams_shutdown_task_insert` **always take ownership** of the passed `*mut BoxedHealthProbe` pointer and unbox/store it internally. Callers must **never** call `probe_free` on a pointer passed to these functions, and must call `probe_*_boxed` fresh for each registration or removal call.
+
+### Dead-Code & Dependency Cleanup
+- Deleted unused modules: `hams/src/preflight.rs` (along with the `serde_with` dependency), `hams/src/probe/async_http.rs` (consolidated into `hams/src/probe/http.rs`), `hams/src/probe/ffitraits.rs`, and `hamsrs/src/ffi/ffitraits.rs`.
+- Removed `thin_trait_object` from both `hams/Cargo.toml` and `hamsrs/Cargo.toml`, and removed the `blocking` feature from `reqwest` in `hams/Cargo.toml`.
 
 ---
 
@@ -173,5 +220,4 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; po
 - **Resolved in [Spec 02](../specs/02-kick-probe-monotonic-ms-spec.md)**: Upgraded `probe_kick_new` to `margin_ms: u64` with monotonic `Instant` deadline tracking inside `Kick`.
 - **Resolved in [Spec 03](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)**: Exported `hams_last_error_length`, `hams_last_error_message`, and `hams_clear_last_error` across `libhams`, removed the split-brain `hams` rlib dependency from `hamsrs/Cargo.toml`, forwarded FFI diagnostics into `HamsError::FfiError`, and replaced `hamsrs::Hams::register_prometheus` with a safe, panic/NUL-contained Rust closure wrapper (`Fn() -> String + Send + Sync + 'static`).
 - **Resolved in [Spec 06](../specs/06-graceful-drain-and-synchronous-bind-spec.md)**: Implemented the 3-state `Stopped → Running → Draining → Stopped` lifecycle with synchronous `TcpListener::bind` startup verification, at-most-once host shutdown callbacks, HTTP draining (`/hams/ready` → `503` while `/hams/alive` stays `200`), and additive `hams_drain`, `hams_is_draining`, and `hams_bound_port` C-API exports + safe `hamsrs` wrappers.
-
-*No open C-ABI contract discrepancies remain in the current baseline.*
+- **Planned in Spec 07**: Simplify probe internals by replacing `thin_trait_object` + `FFIProbe` + `Mutex<HashSet>` with opaque `BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)` over `std::sync::RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>`; export `probe_custom_new`/`probe_custom_boxed`/`probe_custom_free` and upgrade `hamsrs::ProbeCustom` to wrap a real Rust closure over C-API; consolidate `HttpProbe` onto a shared async `reqwest::Client` and convert `DnsProbe`/`TcpProbe` to native async I/O; remove dead `preflight.rs` (`serde_with`) and inert `hams_new(..., logging)` / `HamsConfig::logging` flag.

@@ -40,7 +40,7 @@ sequenceDiagram
     Wrapper->>SharedLib: Forward host logger callbacks
     Dev->>Wrapper: Build configuration & create HaMS with cancellation token
     Wrapper->>SharedLib: Allocate HaMS handle & bind shutdown cancellation callback
-    Dev->>Wrapper: Construct probes (Manual, Kick, HTTP, DNS, TCP, Custom)
+    Dev->>Wrapper: Construct probes (Manual, Kick, HTTP, DNS, TCP, Custom closure over C-API)
     Dev->>Wrapper: Register probes, startup/shutdown tasks & metrics provider
     Wrapper->>SharedLib: Transfer boxed probes & register callbacks safely
     Dev->>Wrapper: Start HaMS
@@ -55,10 +55,10 @@ sequenceDiagram
 ### Key Capabilities
 - **Memory-Safe RAII Resource Management**: Encapsulates every native HaMS and probe handle inside safe Rust abstractions that automatically release underlying shared-library memory when dropped, eliminating manual free calls and preventing leaks or double-frees.
 - **Thread-Safe Shared Probe Handles**: Probe handles are cheaply cloneable and safely shareable across threads and async tasks, enabling background workers to toggle readiness flags or kick watchdog timers without manual synchronization boilerplate.
-- **Idiomatic Configuration & Builder Experience**: Supports both deserialization from standard application configuration files (such as YAML) and a fluent builder pattern with sensible operational defaults.
+- **Idiomatic Configuration & Builder Experience**: Supports both deserialization from standard application configuration files (such as YAML) and a fluent builder pattern containing only active service identity and operational listen address fields with sensible operational defaults (no inert logging toggle).
 - **Synchronous Startup & Bound Port Discovery**: Surfaces startup-gate and socket-bind failures synchronously from start, and lets host services query the actual bound operational port (including OS-assigned ephemeral ports).
 - **Native Async Shutdown & Graceful Drain Coordination**: Accepts a standard async cancellation token during initialization and automatically wires HaMS's shutdown hook to cancel that token once whenever an OS termination signal, HTTP shutdown trigger, or programmatic drain call occurs—allowing the host's main web server to drain traffic while HaMS advertises unready (`503`) and alive (`200`) until the host calls stop.
-- **Full Probe Suite + Custom Rust Probes**: Exposes safe wrappers for all built-in probes (Manual, Kick, HTTP, DNS, TCP) alongside an extensible custom probe abstraction so Rust services can express application-specific health checks cleanly.
+- **Full Probe Suite + Custom Rust Probes**: Exposes safe wrappers for all built-in probes (Manual, Kick, HTTP, DNS, TCP) alongside an extensible custom probe wrapper that accepts a safe, thread-safe Rust health-check closure backed directly by the shared library's custom-probe C-API—with panic containment and automatic closure drop once both the Rust handle and HaMS release all references.
 - **One-Line Host Logging Bridge**: Provides a safe initializer that connects the host Rust application's active logger to the shared library so all HaMS logs appear seamlessly in the host's log output.
 - **Typed Error Propagation**: Translates C-API status codes, null returns, and string-conversion failures into structured Rust error values suitable for standard `?` propagation.
 
@@ -79,7 +79,9 @@ sequenceDiagram
 | **Invalid Strings (Embedded Null Bytes) or Malformed Config** | Rejected immediately at construction time with a typed conversion or configuration error. |
 | **Shared Library Missing at Runtime** | Fails loudly at startup via standard dynamic-linker resolution rather than exhibiting silent partial behavior. |
 | **Concurrent Probe Updates from Multiple Threads** | State transitions (enable, disable, toggle, kick) execute safely without data races. |
+| **Custom Rust Probe Closure Panics** | Panic is caught safely before crossing the shared-library boundary, logged, and reported as unhealthy (`503`) without crashing the operational server. |
 | **Host Drops Probe Clone While Registered in HaMS** | HaMS retains its own boxed reference safely; native probe memory is only released when all references are gone. |
+| **Host Drops Custom Probe Handle While Registered in HaMS** | The Rust closure stays alive safely inside the shared library until HaMS removes the probe or shuts down and all in-flight checks finish, then drops exactly once. |
 
 ---
 

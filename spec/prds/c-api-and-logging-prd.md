@@ -52,12 +52,40 @@ flowchart LR
     LogBridge -->|"Host Logging Callbacks\n(Enabled, Log, Flush)"| HostLogger
 ```
 
+#### Polyglot Custom Probe Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Host as Host Application (Any Language)
+    participant CAPI as HaMS C-API Boundary
+    participant HaMS as HaMS Engine & Tier Registry
+    participant Pool as Blocking Worker Pool
+
+    Host->>CAPI: Create custom probe (name, check callback, optional cleanup callback, state)
+    CAPI-->>Host: Return opaque custom probe handle
+    Host->>CAPI: Request polymorphic probe handle & insert into health tier
+    CAPI->>HaMS: Register shared reference-counted probe entry
+    Host->>CAPI: Free local custom probe handle (optional early release)
+    Note over Host,HaMS: HaMS retains shared ownership of probe & host state
+
+    loop Concurrent Health Scrapes
+        HaMS->>Pool: Dispatch host check callback with opaque state
+        Pool->>Host: Invoke check callback safely off async reactor
+        Host-->>Pool: Return healthy (1), unhealthy (0), or error (<0)
+        Pool-->>HaMS: Map to tier pass/fail status
+    end
+
+    Host->>CAPI: Remove probe from tier or stop HaMS
+    Note over HaMS,Pool: All active evaluations complete before final reference drops
+    HaMS->>Host: Invoke optional cleanup callback once to release state
+```
+
 ### Key Capabilities
 - **Universal C-ABI Shared Object Distribution**: Packages HaMS as a dynamically linkable shared library accompanied by auto-generated C header files so every language with C-FFI support can bind to it without Rust toolchain dependencies at runtime.
-- **Complete Feature Parity via C-API**: Every core HaMS capability—instance lifecycle, probe creation and polymorphic registration (Manual, Kick, HTTP, DNS, TCP), startup and shutdown task scheduling, Prometheus metrics callbacks, shutdown event callbacks, and version introspection—is reachable over the C-API.
-- **Opaque Handle & Polymorphic Probe Lifecycle**: Exposes HaMS instances and probes as opaque handles with deterministic create/free pairings and polymorphic boxing so foreign callers can register heterogeneous probe types into any health tier or lifecycle task list.
+- **Complete Feature Parity via C-API**: Every core HaMS capability—instance lifecycle, probe creation and polymorphic registration (Manual, Kick, HTTP, DNS, TCP, and Custom Host Probes), startup and shutdown task scheduling, Prometheus metrics callbacks, shutdown event callbacks, and version introspection—is reachable over the C-API.
+- **Opaque Handle & Polymorphic Probe Lifecycle**: Exposes HaMS instances and all probes (built-in and custom) under a single opaque polymorphic handle model with reference-counted shared ownership, deterministic create/free pairings, and guaranteed single-invocation state cleanup for custom probes.
 - **Crash-Safe Boundary & Error Diagnostics**: Traps internal failures and panics at the library boundary so errors never unwind into foreign runtimes, returning structured status codes or null sentinels alongside retrievable human-readable diagnostic messages.
-- **Unified Host Logging Aggregation**: Allows the host application to register a logging bridge (level filter, enabled predicate, record writer, and flush callback) at startup so all internal HaMS log records—preserving severity, target, module, source location, and formatted message—are routed directly through the host's logging framework.
+- **Unified Host Logging Aggregation**: Allows the host application to register a logging bridge (level filter, enabled predicate, record writer, and flush callback) at startup so all internal HaMS log records—preserving severity, target, module, source location, and formatted message—are routed directly through the host's logging framework, with logging controlled solely via the unified bridge rather than a redundant per-instance boolean.
 
 ---
 
@@ -74,6 +102,9 @@ flowchart LR
 | Scenario | Expected Consumer / Operator Experience |
 | :--- | :--- |
 | **Null Pointer or Invalid UTF-8 Input** | Call returns failure code or null handle immediately and records a descriptive last-error message for retrieval. |
+| **Null Check Callback or Invalid Name on Custom Probe Creation** | Construction fails immediately returning null with a diagnostic last-error message, without taking ownership of host state or calling the cleanup destructor. |
+| **Custom Probe Callback Returns Negative Error Code** | Treated safely as unhealthy (`503`) without crashing or stalling the operational server. |
+| **Host Frees Custom Probe Handle While Still Registered** | HaMS retains shared ownership of the probe and state; the optional cleanup destructor runs exactly once only after HaMS removes or drops its final reference and all in-flight evaluations complete. |
 | **Logger Initialized More Than Once** | Subsequent initialization attempts are ignored safely without corrupting the active logger or crashing the process. |
 | **Logger Never Initialized by Host** | HaMS continues operating normally without panicking, omitting forwarded logs rather than failing startup. |
 | **Host Metrics Callback Returns Null** | Metrics endpoint degrades gracefully (returns empty payload) without dereferencing null or crashing the operational server. |

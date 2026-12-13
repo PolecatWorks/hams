@@ -6,7 +6,7 @@ This directory holds cross-cutting technical architecture documents, canonical C
 
 | Document | Scope |
 | :--- | :--- |
-| [c-abi-and-ffi-contract.md](./c-abi-and-ffi-contract.md) | Canonical C-ABI shared object contract (`libhams.so` / `libhams.dylib`), `cbindgen` headers (`hams.h`, `ffi-log2.h`), opaque handle ownership, `FFIEnum` / `ffi_helpers` error protocol, `thin_trait_object` polymorphic probes, `ffi-log2` logging ABI, `hamsrs` dynamic linking / `rpath`, and `/hams/*` HTTP operational endpoints. |
+| [c-abi-and-ffi-contract.md](./c-abi-and-ffi-contract.md) | Canonical C-ABI shared object contract (`libhams.so` / `libhams.dylib`), `cbindgen` headers (`hams.h`, `ffi-log2.h`), opaque handle ownership, `FFIEnum` / `ffi_helpers` error protocol, opaque `Arc`-backed polymorphic probes (including custom C callbacks), `ffi-log2` logging ABI, `hamsrs` dynamic linking / `rpath`, and `/hams/*` HTTP operational endpoints. |
 | [ci-cd-and-packaging.md](./ci-cd-and-packaging.md) | Rust workspace & autotools build layout, GitHub Actions PR checks (`.github/workflows/rust.yml`), multi-arch `cargo-chef` scratch container publishing to GHCR (`.github/workflows/docker-publish.yml`), and Kubernetes sample Helm chart (`helm/hams-sample/`). |
 
 ## Downstream Cross-Repo Consumers
