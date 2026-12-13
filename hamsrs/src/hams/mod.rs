@@ -18,7 +18,10 @@ use crate::{
 pub struct Hams {
     // This pointer must never be allowed to leave the struct
     c: *mut ffi::Hams,
+    // Heap-allocated cancellation token pointer registered with HaMS shutdown callback and reclaimed on Drop
+    ct_ptr: *mut CancellationToken,
     // This is a cancellation token that is updated by HaMS to signal that it is time to stop
+    #[allow(dead_code)]
     ct: CancellationToken,
 }
 
@@ -71,24 +74,25 @@ impl Hams {
             ));
         }
 
-        let ct_box = Box::new(ct.clone());
+        let ct_ptr = Box::into_raw(Box::new(ct.clone()));
 
-        // SAFETY: `c` is checked for null above. `ct_box` is converted to a raw pointer and passed to FFI, which takes ownership or invokes the callback with it.
+        // SAFETY: `c` is checked for null above. `ct_ptr` stays valid until `Drop` deregisters the shutdown callback and frees it.
         let ct_retval = unsafe {
-            ffi::hams_register_shutdown(
-                c,
-                Hams::c_cancel_ct,
-                Box::into_raw(ct_box) as *mut libc::c_void,
-            )
+            ffi::hams_register_shutdown(c, Hams::c_cancel_ct, ct_ptr as *mut libc::c_void)
         };
 
         if ct_retval != FFIEnum::Success as i32 {
+            // SAFETY: Registration failed; reclaim both `ct_ptr` and `c` to prevent leaks.
+            unsafe {
+                drop(Box::from_raw(ct_ptr));
+                let _ = ffi::hams_free(c);
+            }
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to register cancellation token".to_string(),
             ));
         }
 
-        Ok(Hams { ct, c })
+        Ok(Hams { c, ct_ptr, ct })
     }
 
     /// This is a callback function that is called by the C API when it is time to stop
@@ -109,7 +113,10 @@ impl Hams {
     pub fn start(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer managed by Hams struct.
         let retval = unsafe { ffi::hams_start(self.c) };
-        if retval == 0 {
+        if retval == FFIEnum::AlreadyRunning as i32 {
+            return Err(crate::hamserror::HamsError::AlreadyRunning);
+        }
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to start HaMS".to_string(),
             ));
@@ -124,7 +131,10 @@ impl Hams {
     pub fn stop(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer managed by Hams struct.
         let retval = unsafe { ffi::hams_stop(self.c) };
-        if retval == 0 {
+        if retval == FFIEnum::NotRunning as i32 {
+            return Err(crate::hamserror::HamsError::NotRunning);
+        }
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to stop HaMS".to_string(),
             ));
@@ -138,13 +148,13 @@ impl Hams {
     /// This function acts on a raw pointer to FFI.
     pub unsafe fn register_prometheus(
         &self,
-        my_cb: extern "C" fn(state: *const c_void) -> *const libc::c_char,
+        my_cb: extern "C" fn(state: *const c_void) -> *mut libc::c_char,
         my_cb_free: extern "C" fn(*mut libc::c_char),
         state: *const c_void,
     ) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: The caller must ensure that the callback functions and state are valid.
         let retval = unsafe { ffi::hams_register_prometheus(self.c, my_cb, my_cb_free, state) };
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to register prometheus".to_string(),
             ));
@@ -157,7 +167,7 @@ impl Hams {
     pub fn deregister_prometheus(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer managed by Hams struct.
         let retval = unsafe { ffi::hams_deregister_prometheus(self.c) };
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to deregister prometheus".to_string(),
             ));
@@ -190,7 +200,7 @@ impl Hams {
         // SAFETY: `self.c` is a valid pointer. `probe_c` is transferred to FFI which takes ownership.
         let retval = unsafe { ffi::hams_alive_insert(self.c, probe_c) };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to insert probe into alive checks".to_string(),
             ));
@@ -210,7 +220,7 @@ impl Hams {
 
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
         let retval = unsafe { ffi::hams_alive_remove(self.c, probe_c) };
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to remove probe from alive checks".to_string(),
             ));
@@ -244,7 +254,7 @@ impl Hams {
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
         let retval = unsafe { ffi::hams_ready_insert(self.c, probe_c) };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to insert probe into ready checks".to_string(),
             ));
@@ -262,7 +272,7 @@ impl Hams {
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
         let retval = unsafe { ffi::hams_ready_remove(self.c, probe_c) };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to remove probe from ready checks".to_string(),
             ));
@@ -287,7 +297,7 @@ impl Hams {
             ffi::hams_startup_task_insert(self.c, probe_c, retries, sleep_ms, timeout_ms)
         };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to insert task into startup tasks".to_string(),
             ));
@@ -312,7 +322,7 @@ impl Hams {
             ffi::hams_shutdown_task_insert(self.c, probe_c, retries, sleep_ms, timeout_ms)
         };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to insert task into shutdown tasks".to_string(),
             ));
@@ -345,7 +355,7 @@ impl Hams {
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
         let retval = unsafe { ffi::hams_startup_insert(self.c, probe_c) };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to insert probe into startup checks".to_string(),
             ));
@@ -363,7 +373,7 @@ impl Hams {
         // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
         let retval = unsafe { ffi::hams_startup_remove(self.c, probe_c) };
 
-        if retval == 0 {
+        if retval != FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to remove probe from startup checks".to_string(),
             ));
@@ -375,11 +385,16 @@ impl Hams {
 /// This trait automatically handles the deallocation of the hams api when the Hams object
 /// goes out of scope
 impl Drop for Hams {
-    /// Releaes the HaMS ffi on drop
+    /// Releases the HaMS ffi on drop
     fn drop(&mut self) {
-        // SAFETY: `self.c` is a valid pointer that we own.
+        // SAFETY: `self.c` and `self.ct_ptr` are valid pointers owned by `Hams`.
+        // Deregister the shutdown callback first (synchronized by HaMS's mutex) so `ct_ptr`
+        // cannot be dereferenced after we free it.
+        let _ = unsafe { ffi::hams_deregister_shutdown(self.c) };
+
         let retval = unsafe { ffi::hams_free(self.c) };
-        if retval == 0 {
+        unsafe { drop(Box::from_raw(self.ct_ptr)) };
+        if retval != FFIEnum::Success as i32 {
             panic!("FAILED to free HaMS");
         }
 
@@ -403,6 +418,40 @@ mod tests {
         hams.stop().unwrap();
 
         assert!(ct.is_cancelled());
+    }
+
+    #[test]
+    fn test_hams_stop_when_not_running_returns_err() {
+        let ct = CancellationToken::new();
+        let config = config::HamsConfig {
+            address: "127.0.0.1:18092".parse().unwrap(),
+            ..config::HamsConfig::default()
+        };
+        let hams = Hams::new(ct, &config).unwrap();
+        assert!(
+            matches!(hams.stop(), Err(crate::hamserror::HamsError::NotRunning)),
+            "Stopping a non-running Hams should return Err(HamsError::NotRunning)"
+        );
+    }
+
+    #[test]
+    fn test_hams_double_start_returns_err() {
+        let ct = CancellationToken::new();
+        let config = config::HamsConfig {
+            address: "127.0.0.1:18093".parse().unwrap(),
+            ..config::HamsConfig::default()
+        };
+        let hams = Hams::new(ct, &config).unwrap();
+        hams.start().unwrap();
+        assert!(
+            hams.start().is_err(),
+            "Starting an already-running Hams should return Err"
+        );
+        hams.stop().unwrap();
+        assert!(
+            matches!(hams.stop(), Err(crate::hamserror::HamsError::NotRunning)),
+            "Stopping an already-stopped Hams should return Err(HamsError::NotRunning)"
+        );
     }
 
     /// Add and remove probes from HaMS

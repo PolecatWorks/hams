@@ -71,7 +71,7 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 
 | Symbol | Ownership / Lifetime Contract |
 | :--- | :--- |
-| `hams_version() -> *const c_char` | Allocates owned `CString`; caller **must** release via `hams_version_free(ptr)`. |
+| `hams_version() -> *mut c_char` | Allocates owned `CString`; caller **must** release via `hams_version_free(ptr)`. |
 | `hams_version_free(ptr: *mut c_char)` | Frees string returned by `hams_version` (no-op on null). |
 | `hams_logger_init(param: LogParam) -> i32` | Initializes global `ffi-log2` logger once; copies `LogParam` function pointers. |
 | `hams_new(name, version, address, logging) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. |
@@ -150,9 +150,8 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`). A
 
 ## 5. Known Contract Discrepancies to Track via Future Specs
 
-The following discrepancies exist in the current baseline and should be addressed via formal specs in [`spec/specs/`](../specs/README.md):
-1. **Kick probe unit mismatch in `hamsrs`**: `hams/src/lib.rs` `probe_kick_new` interprets `margin_secs: c_int` as seconds, whereas `hamsrs/src/probes/kick.rs` currently passes `margin.as_millis()` as `u64`.
-2. **Manual probe enable signature mismatch in `hamsrs`**: `hams/src/lib.rs` defines `probe_manual_enable(ptr: *mut Manual) -> i32`, whereas `hamsrs/src/ffi/mod.rs` declares an extra `valid: bool` parameter.
-3. **Safe metrics callback in `hamsrs`**: `hamsrs::Hams::register_prometheus` is currently `unsafe` and takes raw C function pointers rather than a safe `Fn() -> String + Send + 'static` closure adapter.
-4. **FFI last-error forwarding in `hamsrs`**: `hamsrs` currently maps C-API failure codes to generic `HamsError::Message(...)` strings instead of reading the thread-local error message from `ffi_helpers`.
-5. **Cancellation token box lifetime in `hamsrs::Hams::new`**: `Box::into_raw(ct_box)` passed to `hams_register_shutdown` is not currently reclaimed on `Drop`.
+*(Note: Kick probe unit/type alignment, `probe_manual_enable` arity, `hams_version`/`hams_register_prometheus` pointer mutability, `probe_free` thin-trait-object deallocation, `probe_manual_new` invalid UTF-8 null return, `FFIEnum` parity, and `hamsrs::Hams` `CancellationToken` `Drop` cleanup were resolved in [Spec 01](../specs/01-ffi-signature-and-memory-safety-spec.md).)*
+
+The following discrepancies remain in the current baseline and should be addressed via future specs in [`spec/specs/`](../specs/README.md):
+1. **Safe metrics callback in `hamsrs`**: `hamsrs::Hams::register_prometheus` is currently `unsafe` and takes raw C function pointers rather than a safe `Fn() -> String + Send + 'static` closure adapter.
+2. **FFI last-error forwarding in `hamsrs`**: `hamsrs` currently maps C-API failure codes to generic `HamsError::Message(...)` strings instead of reading the thread-local error message from `ffi_helpers`.

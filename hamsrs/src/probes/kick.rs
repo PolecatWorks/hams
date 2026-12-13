@@ -35,22 +35,23 @@ impl ProbeKickInner {
     {
         info!("New KickHealthProbe: {name}");
         let c_name = std::ffi::CString::new(name.into())?;
+        let margin_secs: libc::c_int = margin.as_secs().try_into()?;
         // SAFETY: `c_name` is valid.
-        let c = unsafe { ffi::probe_kick_new(c_name.as_ptr(), margin.as_millis().try_into()?) };
+        let c = unsafe { ffi::probe_kick_new(c_name.as_ptr(), margin_secs) };
 
         if c.is_null() {
             return Err(HamsError::Message(
                 "Failed to create Probe object".to_string(),
             ));
         }
-        Ok(ProbeKickInner { c: c.into() })
+        Ok(ProbeKickInner { c })
     }
 
     pub fn kick(&self) -> Result<(), HamsError> {
         // SAFETY: `self.c` is valid.
         let retval = unsafe { ffi::probe_kick_kick(self.c) };
 
-        if retval == 0 {
+        if retval != crate::hamserror::FFIEnum::Success as i32 {
             return Err(HamsError::Message("Failed to kick Probe".to_string()));
         }
         Ok(())
@@ -152,5 +153,57 @@ mod tests {
         hams.alive_insert(probe_kick.clone()).unwrap();
         println!("Probe added to hams: {probe_kick:?}");
         hams.alive_remove(&probe_kick).unwrap();
+    }
+
+    #[test]
+    fn test_probe_kick_expires_in_seconds() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let port = 18091;
+        let config = crate::hams::config::HamsConfig {
+            address: format!("127.0.0.1:{port}").parse().unwrap(),
+            name: "kick_expiry_test".to_string(),
+            version: "0.1.0".to_string(),
+            logging: false,
+        };
+        let hams = crate::hams::Hams::new(CancellationToken::new(), &config).unwrap();
+        let probe_kick = ProbeKick::new("kick_1s", Duration::from_secs(1)).unwrap();
+
+        hams.alive_insert(probe_kick.clone()).unwrap();
+        hams.start().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let get_alive_status = || -> String {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            stream
+                .write_all(
+                    b"GET /hams/alive HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            buf.lines().next().unwrap_or_default().to_string()
+        };
+
+        probe_kick.kick().unwrap();
+        assert!(
+            get_alive_status().contains("200 OK"),
+            "Expected 200 OK immediately after kick"
+        );
+
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            get_alive_status().contains("503"),
+            "Expected 503 Service Unavailable after 1s margin elapsed"
+        );
+
+        probe_kick.kick().unwrap();
+        assert!(
+            get_alive_status().contains("200 OK"),
+            "Expected 200 OK again after kicking probe"
+        );
+
+        hams.stop().unwrap();
     }
 }

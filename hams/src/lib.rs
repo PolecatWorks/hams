@@ -38,7 +38,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Return the version of the library
 #[unsafe(no_mangle)]
-pub extern "C" fn hams_version() -> *const libc::c_char {
+pub extern "C" fn hams_version() -> *mut libc::c_char {
     let version = format!("{NAME}:{VERSION}");
     let c_version = std::ffi::CString::new(version).unwrap();
     c_version.into_raw()
@@ -603,7 +603,8 @@ pub unsafe extern "C" fn probe_manual_new(name: *const libc::c_char, check: bool
         }
         Err(e) => {
             error!("Failed to create ManualHealthProbe");
-            (e.into_ffi_enum_with_update() as u32) as *mut Manual
+            let _ = e.into_ffi_enum_with_update();
+            std::ptr::null_mut()
         }
     }
 }
@@ -655,7 +656,7 @@ pub unsafe extern "C" fn probe_free(ptr: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
 
     catch_panic!(
-        let probe = unsafe { Box::from_raw(ptr) };
+        let probe = unsafe { BoxedHealthProbe::from_raw(ptr as *mut ()) };
 
         info!("Releasing probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
         drop(probe);
@@ -740,7 +741,15 @@ pub unsafe extern "C" fn probe_kick_new(
     ffi_helpers::null_pointer_check!(name);
 
     catch_panic!(
-        let name_str = unsafe {CStr::from_ptr(name) }.to_str().unwrap();
+        if margin_secs < 0 {
+            return Err(HamsError::Message(format!(
+                "Invalid negative kick margin: {margin_secs}"
+            ))
+            .into());
+        }
+        let name_str = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(HamsError::from)?;
         let margin = std::time::Duration::from_secs(margin_secs as u64);
         info!("Creating KickHealthProbe: {}", name_str);
 
@@ -1353,5 +1362,80 @@ mod tests {
         unsafe { hams_stop(my_hams) };
         unsafe { probe_http_free(http_probe) };
         unsafe { hams_free(my_hams) };
+    }
+
+    #[test]
+    fn probe_free_releases_boxed_probes() {
+        use crate::probe::dns::{probe_dns_boxed, probe_dns_free, probe_dns_new};
+        use crate::probe::http::{probe_http_boxed, probe_http_free, probe_http_new};
+        use crate::probe::tcp::{probe_tcp_boxed, probe_tcp_free, probe_tcp_new};
+
+        let c_name = std::ffi::CString::new("boxed_free_test").unwrap();
+        let manual = unsafe { probe_manual_new(c_name.as_ptr(), true) };
+        assert!(!manual.is_null());
+        let manual_boxed = unsafe { probe_manual_boxed(manual) };
+        assert!(!manual_boxed.is_null());
+        assert_eq!(unsafe { probe_free(manual_boxed) }, 1);
+        assert_eq!(unsafe { probe_manual_free(manual) }, 1);
+
+        let kick = unsafe { probe_kick_new(c_name.as_ptr(), 5) };
+        assert!(!kick.is_null());
+        let kick_boxed = unsafe { probe_kick_boxed(kick) };
+        assert!(!kick_boxed.is_null());
+        assert_eq!(unsafe { probe_free(kick_boxed) }, 1);
+        assert_eq!(unsafe { probe_kick_free(kick) }, 1);
+
+        let c_url = std::ffi::CString::new("http://example.com").unwrap();
+        let http = unsafe { probe_http_new(c_name.as_ptr(), c_url.as_ptr(), ptr::null(), 0) };
+        assert!(!http.is_null());
+        let http_boxed = unsafe { probe_http_boxed(http) };
+        assert!(!http_boxed.is_null());
+        assert_eq!(unsafe { probe_free(http_boxed) }, 1);
+        assert_eq!(unsafe { probe_http_free(http) }, 1);
+
+        let c_host = std::ffi::CString::new("localhost").unwrap();
+        let dns = unsafe { probe_dns_new(c_name.as_ptr(), c_host.as_ptr()) };
+        assert!(!dns.is_null());
+        let dns_boxed = unsafe { probe_dns_boxed(dns) };
+        assert!(!dns_boxed.is_null());
+        assert_eq!(unsafe { probe_free(dns_boxed) }, 1);
+        assert_eq!(unsafe { probe_dns_free(dns) }, 1);
+
+        let c_addr = std::ffi::CString::new("127.0.0.1:80").unwrap();
+        let tcp = unsafe { probe_tcp_new(c_name.as_ptr(), c_addr.as_ptr(), 100) };
+        assert!(!tcp.is_null());
+        let tcp_boxed = unsafe { probe_tcp_boxed(tcp) };
+        assert!(!tcp_boxed.is_null());
+        assert_eq!(unsafe { probe_free(tcp_boxed) }, 1);
+        assert_eq!(unsafe { probe_tcp_free(tcp) }, 1);
+    }
+
+    #[test]
+    fn probe_manual_new_invalid_utf8_returns_null() {
+        ffi_helpers::error_handling::clear_last_error();
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let ptr = unsafe { probe_manual_new(bad_utf8.as_ptr() as *const libc::c_char, true) };
+        assert_eq!(ptr, ptr::null_mut());
+        assert!(ffi_error_to_result().is_err());
+    }
+
+    #[test]
+    fn probe_kick_new_negative_margin_returns_null() {
+        ffi_helpers::error_handling::clear_last_error();
+        let c_name = std::ffi::CString::new("neg_kick").unwrap();
+        let ptr = unsafe { probe_kick_new(c_name.as_ptr(), -5) };
+        assert_eq!(ptr, ptr::null_mut());
+        assert!(ffi_error_to_result().is_err());
+    }
+
+    #[test]
+    fn hams_version_roundtrip() {
+        let ver_ptr = hams_version();
+        assert!(!ver_ptr.is_null());
+        let ver = unsafe { CStr::from_ptr(ver_ptr.cast_const()) }
+            .to_str()
+            .unwrap();
+        assert!(ver.starts_with("hams:"));
+        unsafe { hams_version_free(ver_ptr) };
     }
 }

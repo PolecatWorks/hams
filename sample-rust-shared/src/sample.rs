@@ -2,7 +2,7 @@ use libc::c_void;
 use std::ffi::CString;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn prometheus_response(ptr: *const c_void) -> *const libc::c_char {
+pub extern "C" fn prometheus_response(ptr: *const c_void) -> *mut libc::c_char {
     println!("Callback from C2");
 
     let state = unsafe { &*(ptr as *const String) };

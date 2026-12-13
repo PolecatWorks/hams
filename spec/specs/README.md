@@ -17,4 +17,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 
 ## Index of Specifications
 
-*No implementation specs have been authored yet — the existing codebase baseline is captured in [`spec/prds/`](../prds/README.md) and [`spec/architecture/`](../architecture/README.md). Add numbered specs here before implementing new features or contract fixes.*
+*   [01. C-ABI / FFI Signature Alignment & Memory-Safety Fixes](./01-ffi-signature-and-memory-safety-spec.md) - `complete`
