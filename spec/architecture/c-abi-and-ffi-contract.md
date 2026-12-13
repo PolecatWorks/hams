@@ -94,7 +94,7 @@ Probes implement `HealthProbe: Sync + Send` using `#[thin_trait_object]`, erasin
 | Probe Family | Constructor / Mutators / Box / Free |
 | :--- | :--- |
 | **Manual** | `probe_manual_new(name, check)`, `probe_manual_enable`, `probe_manual_disable`, `probe_manual_toggle`, `probe_manual_check`, `probe_manual_boxed`, `probe_manual_free` |
-| **Kick (Watchdog)** | `probe_kick_new(name, margin_secs)`, `probe_kick_kick`, `probe_kick_boxed`, `probe_kick_free` |
+| **Kick (Watchdog)** | `probe_kick_new(name, margin_ms: u64)` (monotonic `Instant` deadline), `probe_kick_kick`, `probe_kick_boxed`, `probe_kick_free` |
 | **HTTP** | `probe_http_new(name, url, codes, codes_len)`, `probe_http_boxed`, `probe_http_free` |
 | **DNS** | `probe_dns_new(name, host)`, `probe_dns_boxed`, `probe_dns_free` |
 | **TCP** | `probe_tcp_new(name, addr, timeout_ms)`, `probe_tcp_boxed`, `probe_tcp_free` |

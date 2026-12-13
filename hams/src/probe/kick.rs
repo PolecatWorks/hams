@@ -2,7 +2,7 @@ use crate::probe::HealthProbe;
 use libc::time_t;
 use std::ffi::{CString, c_char};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::BoxedHealthProbe;
 
@@ -12,8 +12,8 @@ use super::BoxedHealthProbe;
 pub struct Kick {
     name: String,
     c_name: CString,
-    /// The time of the last kick in seconds since UNIX_EPOCH
-    latest: Arc<Mutex<time_t>>,
+    /// Monotonic instant of the last kick
+    latest: Arc<Mutex<Instant>>,
     margin: Duration,
 }
 
@@ -24,26 +24,19 @@ impl Kick {
         Self {
             c_name: CString::new(name_str.clone()).expect("CString::new failed"),
             name: name_str,
-            latest: Arc::new(Mutex::new(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-                    .try_into()
-                    .unwrap(),
-            )),
+            latest: Arc::new(Mutex::new(Instant::now())),
             margin,
         }
     }
 
     /// Reset the timer
     pub fn kick(&self) {
-        *self.latest.lock().unwrap() = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .try_into()
-            .unwrap();
+        *self.latest.lock().unwrap() = Instant::now();
+    }
+
+    /// Evaluate whether the probe is healthy at the given monotonic instant
+    pub(crate) fn check_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(*self.latest.lock().unwrap()) < self.margin
     }
 
     /// Return a BoxedHealthProbe for the probe
@@ -58,39 +51,39 @@ impl HealthProbe for Kick {
         self.c_name.as_ptr()
     }
 
-    fn check(&self, time: time_t) -> i32 {
-        let duration_secs: i64 = self.margin.as_secs().try_into().unwrap();
-
-        (time < *self.latest.lock().unwrap() + duration_secs) as i32
+    fn check(&self, _time: time_t) -> i32 {
+        self.check_at(Instant::now()) as i32
     }
 }
 
 #[cfg(test)]
 mod tests {
-
-    use std::time::UNIX_EPOCH;
-
     use super::*;
 
     #[test]
-    fn test_kick() {
-        let probe = Kick::new("test", Duration::from_secs(1));
+    fn test_kick_monotonic_ms_fidelity() {
+        let probe = Kick::new("test", Duration::from_millis(150));
+        let start = *probe.latest.lock().unwrap();
 
-        // let time_now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs().try_into().unwrap();
+        assert!(probe.check_at(start));
+        assert!(probe.check_at(start + Duration::from_millis(149)));
+        assert!(!probe.check_at(start + Duration::from_millis(150)));
+        assert!(!probe.check_at(start + Duration::from_millis(200)));
 
-        let time_now = *probe.latest.lock().unwrap();
-
-        assert!(probe.check(time_now) == 1);
         probe.kick();
-        assert!(probe.check(time_now) == 1);
-        // We can just check the time
-        assert!(probe.check(time_now + 2) == 0);
+        assert!(probe.check_at(Instant::now()));
+    }
+
+    #[test]
+    fn test_kick_zero_margin_unhealthy() {
+        let probe = Kick::new("zero", Duration::ZERO);
+        assert!(!probe.check_at(Instant::now()));
     }
 
     // Test the boxed_probe method
     #[test]
     fn test_boxed_probe() {
-        let probe = Kick::new("test", Duration::from_secs(1));
+        let probe = Kick::new("test", Duration::from_millis(500));
         let boxed_probe = probe.boxed_probe();
         assert_eq!(
             unsafe { std::ffi::CStr::from_ptr(boxed_probe.name()) }
@@ -99,13 +92,6 @@ mod tests {
             "test"
         );
 
-        let time_now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .try_into()
-            .unwrap();
-
-        assert!(boxed_probe.check(time_now) == 1);
+        assert_eq!(boxed_probe.check(0), 1);
     }
 }

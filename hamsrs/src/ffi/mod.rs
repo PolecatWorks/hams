@@ -120,7 +120,7 @@ unsafe extern "C" {
     pub fn probe_manual_toggle(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_check(probe: *mut ManualProbe) -> i32;
 
-    pub fn probe_kick_new(name: *const libc::c_char, margin_secs: libc::c_int) -> *mut KickProbe;
+    pub fn probe_kick_new(name: *const libc::c_char, margin_ms: u64) -> *mut KickProbe;
     pub fn probe_kick_free(probe: *mut KickProbe) -> i32;
     pub fn probe_kick_boxed(probe: *mut KickProbe) -> *mut BProbe;
     pub fn probe_kick_kick(probe: *mut KickProbe) -> i32;

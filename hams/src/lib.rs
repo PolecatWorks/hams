@@ -19,7 +19,7 @@ use error::{FFIEnum, HamsError};
 use ffi_helpers::catch_panic;
 use ffi_log2::{LogParam, logger_init};
 use hams::config::{HamsConfig, TaskConfig};
-use libc::{c_int, c_void};
+use libc::c_void;
 use log::{error, info};
 use probe::ffitraits::BoxedHealthProbe;
 use probe::kick::Kick;
@@ -732,26 +732,17 @@ pub unsafe extern "C" fn probe_manual_check(ptr: *mut Manual) -> i32 {
 /// Return a kick health probe
 ///
 /// # Safety
-/// Create a kick health probe
+/// Create a kick health probe with a watchdog margin in milliseconds
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn probe_kick_new(
-    name: *const libc::c_char,
-    margin_secs: c_int,
-) -> *mut Kick {
+pub unsafe extern "C" fn probe_kick_new(name: *const libc::c_char, margin_ms: u64) -> *mut Kick {
     ffi_helpers::null_pointer_check!(name);
 
     catch_panic!(
-        if margin_secs < 0 {
-            return Err(HamsError::Message(format!(
-                "Invalid negative kick margin: {margin_secs}"
-            ))
-            .into());
-        }
         let name_str = unsafe { CStr::from_ptr(name) }
             .to_str()
             .map_err(HamsError::from)?;
-        let margin = std::time::Duration::from_secs(margin_secs as u64);
-        info!("Creating KickHealthProbe: {}", name_str);
+        let margin = std::time::Duration::from_millis(margin_ms);
+        info!("Creating KickHealthProbe: {} ({}ms)", name_str, margin_ms);
 
         let probe = probe::kick::Kick::new(name_str, margin);
         Ok(Box::into_raw(Box::new(probe)))
@@ -1378,7 +1369,7 @@ mod tests {
         assert_eq!(unsafe { probe_free(manual_boxed) }, 1);
         assert_eq!(unsafe { probe_manual_free(manual) }, 1);
 
-        let kick = unsafe { probe_kick_new(c_name.as_ptr(), 5) };
+        let kick = unsafe { probe_kick_new(c_name.as_ptr(), 5000) };
         assert!(!kick.is_null());
         let kick_boxed = unsafe { probe_kick_boxed(kick) };
         assert!(!kick_boxed.is_null());
@@ -1420,10 +1411,28 @@ mod tests {
     }
 
     #[test]
-    fn probe_kick_new_negative_margin_returns_null() {
+    fn probe_kick_new_subsecond_margin_ms() {
+        let c_name = std::ffi::CString::new("subsec_kick").unwrap();
+        let ptr = unsafe { probe_kick_new(c_name.as_ptr(), 150) };
+        assert!(!ptr.is_null());
+
+        let probe = unsafe { &*ptr };
+        assert_eq!(probe.check(0), 1);
+
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(probe.check(0), 0);
+
+        assert_eq!(unsafe { probe_kick_kick(ptr) }, 1);
+        assert_eq!(probe.check(0), 1);
+
+        assert_eq!(unsafe { probe_kick_free(ptr) }, 1);
+    }
+
+    #[test]
+    fn probe_kick_new_invalid_utf8_returns_null() {
         ffi_helpers::error_handling::clear_last_error();
-        let c_name = std::ffi::CString::new("neg_kick").unwrap();
-        let ptr = unsafe { probe_kick_new(c_name.as_ptr(), -5) };
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let ptr = unsafe { probe_kick_new(bad_utf8.as_ptr() as *const libc::c_char, 1000) };
         assert_eq!(ptr, ptr::null_mut());
         assert!(ffi_error_to_result().is_err());
     }

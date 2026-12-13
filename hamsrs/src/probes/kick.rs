@@ -35,9 +35,9 @@ impl ProbeKickInner {
     {
         info!("New KickHealthProbe: {name}");
         let c_name = std::ffi::CString::new(name.into())?;
-        let margin_secs: libc::c_int = margin.as_secs().try_into()?;
+        let margin_ms: u64 = margin.as_millis().try_into()?;
         // SAFETY: `c_name` is valid.
-        let c = unsafe { ffi::probe_kick_new(c_name.as_ptr(), margin_secs) };
+        let c = unsafe { ffi::probe_kick_new(c_name.as_ptr(), margin_ms) };
 
         if c.is_null() {
             return Err(HamsError::Message(
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_kick_expires_in_seconds() {
+    fn test_probe_kick_expires_in_ms() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
@@ -168,7 +168,7 @@ mod tests {
             logging: false,
         };
         let hams = crate::hams::Hams::new(CancellationToken::new(), &config).unwrap();
-        let probe_kick = ProbeKick::new("kick_1s", Duration::from_secs(1)).unwrap();
+        let probe_kick = ProbeKick::new("kick_200ms", Duration::from_millis(200)).unwrap();
 
         hams.alive_insert(probe_kick.clone()).unwrap();
         hams.start().unwrap();
@@ -192,10 +192,10 @@ mod tests {
             "Expected 200 OK immediately after kick"
         );
 
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(350));
         assert!(
             get_alive_status().contains("503"),
-            "Expected 503 Service Unavailable after 1s margin elapsed"
+            "Expected 503 Service Unavailable after 200ms margin elapsed"
         );
 
         probe_kick.kick().unwrap();
