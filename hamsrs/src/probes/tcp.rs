@@ -28,7 +28,9 @@ impl ProbeTcpInner {
 
         let c = unsafe { ffi::probe_tcp_new(c_name.as_ptr(), c_addr.as_ptr(), timeout_ms) };
         if c.is_null() {
-            return Err(HamsError::Message("Failed to create Tcp Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error(
+                "Failed to create Tcp Probe",
+            ));
         }
         Ok(Self { c })
     }
@@ -36,7 +38,7 @@ impl ProbeTcpInner {
     fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
         let c = unsafe { ffi::probe_tcp_boxed(self.c) };
         if c.is_null() {
-            return Err(HamsError::Message("Failed to box Tcp Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Failed to box Tcp Probe"));
         }
         unsafe { Ok(BoxedHealthProbe::from_raw(c as *mut ())) }
     }
@@ -66,5 +68,24 @@ impl ProbeTcp {
 impl Probe for ProbeTcp {
     fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
         self.inner.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ffi_error_forwarded_for_invalid_tcp_addr() {
+        let err = ProbeTcp::new("bad_tcp", "invalid_addr", 100).unwrap_err();
+        match err {
+            HamsError::FfiError(msg) => {
+                assert!(
+                    msg.contains("Invalid address"),
+                    "Unexpected FFI error: {msg}"
+                );
+            }
+            other => panic!("Expected HamsError::FfiError, got {other:?}"),
+        }
     }
 }

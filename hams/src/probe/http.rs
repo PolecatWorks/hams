@@ -83,8 +83,12 @@ pub unsafe extern "C" fn probe_http_new(
     ffi_helpers::null_pointer_check!(url);
 
     catch_panic!(
-        let name_str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-        let url_str = unsafe { CStr::from_ptr(url).to_str().unwrap() };
+        let name_str = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(HamsError::from)?;
+        let url_str = unsafe { CStr::from_ptr(url) }
+            .to_str()
+            .map_err(HamsError::from)?;
 
         let expected_codes = if !codes.is_null() && codes_len > 0 {
             Some(unsafe { std::slice::from_raw_parts(codes, codes_len).to_vec() })
@@ -92,13 +96,8 @@ pub unsafe extern "C" fn probe_http_new(
             None
         };
 
-        match HttpProbe::new(name_str, url_str, expected_codes) {
-            Ok(probe) => Ok(Box::into_raw(Box::new(probe))),
-            Err(e) => {
-                log::error!("Failed to create HttpProbe: {}", e);
-                Ok(std::ptr::null_mut())
-            }
-        }
+        let probe = HttpProbe::new(name_str, url_str, expected_codes)?;
+        Ok(Box::into_raw(Box::new(probe)))
     )
 }
 

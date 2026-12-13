@@ -10,12 +10,8 @@ use ffi_log2::log_param;
 
 use tokio_util::sync::CancellationToken;
 
-use hamsrs::hams::config::HamsConfig;
-use libc::c_void;
-
 mod client;
 mod config;
-mod sample;
 
 use config::Config;
 use hamsrs::hams_logger_init;
@@ -27,8 +23,6 @@ use hamsrs::Hams;
 use hamsrs::NAME;
 use hamsrs::ProbeManual;
 use hamsrs::VERSION;
-
-use sample::{prometheus_response, prometheus_response_free};
 
 use crate::client::run_client_test;
 
@@ -55,11 +49,6 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn prometheus_response0() {
-    println!("Callback from C");
 }
 
 pub fn main() -> ExitCode {
@@ -109,14 +98,8 @@ pub fn main() -> ExitCode {
 
             let state_string = String::from("Hello from Rust PROMETHEUS");
 
-            unsafe {
-                hams.register_prometheus(
-                    prometheus_response,
-                    prometheus_response_free,
-                    &state_string as *const String as *const c_void,
-                )
-            }
-            .expect("register prometheus CBs");
+            hams.register_prometheus(move || format!("test {state_string}"))
+                .expect("register prometheus callback");
 
             hams.alive_insert(probe0.clone())
                 .expect("insert probe0 into alive");

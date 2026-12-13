@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md)
+- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]
@@ -107,8 +107,8 @@ sequenceDiagram
 - **Key Trade-offs**:
   - *Dynamically linking via C-API vs. direct Rust crate dependency*: Dynamically linking through `libhams` adds shared-library deployment coordination, but validates the polyglot ABI continuously and keeps binary semantics uniform across languages.
 - **Open Questions**:
-  - [ ] Should `hamsrs` provide a completely safe closure-based Prometheus metrics registration API (eliminating the current `unsafe` function-pointer entry point)?
-  - [ ] Should `hamsrs` map thread-local FFI diagnostic strings into typed error variants automatically?
+  - [x] Should `hamsrs` provide a completely safe closure-based Prometheus metrics registration API (eliminating the current `unsafe` function-pointer entry point)? *(Resolved in Spec 03.)*
+  - [x] Should `hamsrs` map thread-local FFI diagnostic strings into typed error variants automatically? *(Resolved in Spec 03.)*
   - [ ] What is the target release cadence and readiness checklist for publishing `hamsrs` to crates.io?
 
 ---

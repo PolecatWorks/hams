@@ -40,8 +40,8 @@ impl ProbeKickInner {
         let c = unsafe { ffi::probe_kick_new(c_name.as_ptr(), margin_ms) };
 
         if c.is_null() {
-            return Err(HamsError::Message(
-                "Failed to create Probe object".to_string(),
+            return Err(crate::hamserror::last_ffi_error(
+                "Failed to create Probe object",
             ));
         }
         Ok(ProbeKickInner { c })
@@ -52,7 +52,7 @@ impl ProbeKickInner {
         let retval = unsafe { ffi::probe_kick_kick(self.c) };
 
         if retval != crate::hamserror::FFIEnum::Success as i32 {
-            return Err(HamsError::Message("Failed to kick Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Failed to kick Probe"));
         }
         Ok(())
     }
@@ -62,8 +62,7 @@ impl ProbeKickInner {
         let c = unsafe { ffi::probe_kick_boxed(self.c) };
 
         if c.is_null() {
-            // panic!("PUT GOOD ERROR HERE");
-            return Err(HamsError::Message("Could not box probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Could not box probe"));
         }
         // SAFETY: `c` is a valid pointer returned from ffi.
         let probe = unsafe { BoxedHealthProbe::from_raw(c as *mut ()) };

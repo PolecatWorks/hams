@@ -82,6 +82,9 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 | `hams_deregister_shutdown(ptr) -> i32` | Clears registered shutdown callback. |
 | `hams_register_prometheus(ptr, cb, cb_free, state) -> i32` | Stores `cb(state) -> *mut c_char` and `cb_free(*mut c_char)`; on each `/hams/metrics` scrape, HaMS copies the returned C string and immediately invokes `cb_free`. |
 | `hams_deregister_prometheus(ptr) -> i32` | Clears registered Prometheus metrics callback. |
+| `hams_last_error_length() -> c_int` | Returns `0` if no error is set on the calling thread, or the UTF-8 byte length including trailing NUL terminator. |
+| `hams_last_error_message(buffer, length) -> c_int` | Writes the calling thread's last error into `buffer` (returns bytes written including NUL, `0` if none, or `-1` on null/undersized buffer). |
+| `hams_clear_last_error()` | Clears the calling thread's last error message. |
 
 ### Polymorphic Probe Exports (`BoxedHealthProbe`)
 
@@ -148,10 +151,10 @@ Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`). A
 
 ---
 
-## 5. Known Contract Discrepancies to Track via Future Specs
+## 5. Known Contract Discrepancies & Resolution Log
 
-*(Note: Kick probe unit/type alignment, `probe_manual_enable` arity, `hams_version`/`hams_register_prometheus` pointer mutability, `probe_free` thin-trait-object deallocation, `probe_manual_new` invalid UTF-8 null return, `FFIEnum` parity, and `hamsrs::Hams` `CancellationToken` `Drop` cleanup were resolved in [Spec 01](../specs/01-ffi-signature-and-memory-safety-spec.md).)*
+- **Resolved in [Spec 01](../specs/01-ffi-signature-and-memory-safety-spec.md)**: `probe_manual_enable` arity, `hams_version`/`hams_register_prometheus` pointer mutability, `probe_free` thin-trait-object deallocation, `probe_manual_new` invalid UTF-8 null return, `FFIEnum` parity, and `hamsrs::Hams` `CancellationToken` `Drop` cleanup.
+- **Resolved in [Spec 02](../specs/02-kick-probe-monotonic-ms-spec.md)**: Upgraded `probe_kick_new` to `margin_ms: u64` with monotonic `Instant` deadline tracking inside `Kick`.
+- **Resolved in [Spec 03](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)**: Exported `hams_last_error_length`, `hams_last_error_message`, and `hams_clear_last_error` across `libhams`, removed the split-brain `hams` rlib dependency from `hamsrs/Cargo.toml`, forwarded FFI diagnostics into `HamsError::FfiError`, and replaced `hamsrs::Hams::register_prometheus` with a safe, panic/NUL-contained Rust closure wrapper (`Fn() -> String + Send + Sync + 'static`).
 
-The following discrepancies remain in the current baseline and should be addressed via future specs in [`spec/specs/`](../specs/README.md):
-1. **Safe metrics callback in `hamsrs`**: `hamsrs::Hams::register_prometheus` is currently `unsafe` and takes raw C function pointers rather than a safe `Fn() -> String + Send + 'static` closure adapter.
-2. **FFI last-error forwarding in `hamsrs`**: `hamsrs` currently maps C-API failure codes to generic `HamsError::Message(...)` strings instead of reading the thread-local error message from `ffi_helpers`.
+*No open C-ABI contract discrepancies remain in the current baseline.*
