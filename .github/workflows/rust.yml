@@ -64,4 +64,4 @@ jobs:
         cache: maven
     - name: Build and test sample-kotlin
       working-directory: sample-kotlin
-      run: mvn -B test -Djna.library.path="${GITHUB_WORKSPACE}/target/lib"
+      run: mvn -B -s maven-settings.xml test -Djna.library.path="${GITHUB_WORKSPACE}/target/lib"
