@@ -58,7 +58,7 @@ sequenceDiagram
 - **Idiomatic Configuration & Builder Experience**: Supports both deserialization from standard application configuration files (such as YAML) and a fluent builder pattern containing only active service identity and operational listen address fields with sensible operational defaults (no inert logging toggle).
 - **Synchronous Startup & Bound Port Discovery**: Surfaces startup-gate and socket-bind failures synchronously from start, and lets host services query the actual bound operational port (including OS-assigned ephemeral ports).
 - **Native Async Shutdown & Graceful Drain Coordination**: Accepts a standard async cancellation token during initialization and automatically wires HaMS's shutdown hook to cancel that token once whenever an OS termination signal, HTTP shutdown trigger, or programmatic drain call occurs—allowing the host's main web server to drain traffic while HaMS advertises unready (`503`) and alive (`200`) until the host calls stop.
-- **Full Probe Suite + Custom Rust Probes**: Exposes safe wrappers for all built-in probes (Manual, Kick, HTTP, DNS, TCP) alongside an extensible custom probe wrapper that accepts a safe, thread-safe Rust health-check closure backed directly by the shared library's custom-probe C-API—with panic containment and automatic closure drop once both the Rust handle and HaMS release all references.
+- **Full Probe Suite + Custom Rust Probes & Per-Probe Resilience Options**: Exposes safe wrappers for all built-in probes (Manual, Kick, HTTP, DNS, TCP) alongside an extensible custom probe wrapper that accepts a safe, thread-safe Rust health-check closure backed directly by the shared library's custom-probe C-API—with panic containment and automatic closure drop once both the Rust handle and HaMS release all references—and typed registration helpers accepting optional per-probe evaluation timeouts and result cache lifetimes.
 - **One-Line Host Logging Bridge**: Provides a safe initializer that connects the host Rust application's active logger to the shared library so all HaMS logs appear seamlessly in the host's log output.
 - **Typed Error Propagation**: Translates C-API status codes, null returns, and string-conversion failures into structured Rust error values suitable for standard `?` propagation.
 
@@ -76,6 +76,7 @@ sequenceDiagram
 | Scenario | Expected Consumer / Operator Experience |
 | :--- | :--- |
 | **Duplicate Probe Insertion or Missing Probe Removal** | Returns a typed error rather than silently ignoring the mismatch or panicking. |
+| **Zero or Unset Probe Timeout / Cache Lifetime Options** | Omitting options or passing zero durations disables tier timeout guards or caching respectively, preserving immediate live evaluation semantics. |
 | **Invalid Strings (Embedded Null Bytes) or Malformed Config** | Rejected immediately at construction time with a typed conversion or configuration error. |
 | **Shared Library Missing at Runtime** | Fails loudly at startup via standard dynamic-linker resolution rather than exhibiting silent partial behavior. |
 | **Concurrent Probe Updates from Multiple Threads** | State transitions (enable, disable, toggle, kick) execute safely without data races. |
