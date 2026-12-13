@@ -13,6 +13,10 @@ pub enum FFIEnum {
     UnknownError = -1,
     /// CString error
     CStringError = -2,
+    /// AlreadyRunning error
+    AlreadyRunning = -3,
+    /// NotRunning error
+    NotRunning = -4,
 }
 
 // Error type for handling errors on FFI calls
@@ -28,6 +32,13 @@ pub enum HamsError {
     /// Error when building config
     #[error("Error building config")]
     ConfigError(#[from] HamsConfigBuilderError),
+
+    /// Service is already running
+    #[error("Service is already running")]
+    AlreadyRunning,
+    /// Service is not running
+    #[error("Service is not running")]
+    NotRunning,
 
     /// An error with unknown source
     #[error("Unknown error")]

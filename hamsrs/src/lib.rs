@@ -21,7 +21,7 @@ pub fn hams_version() -> String {
     if c_str.is_null() {
         return String::new();
     }
-    let r_str = unsafe { CStr::from_ptr(c_str) };
+    let r_str = unsafe { CStr::from_ptr(c_str.cast_const()) };
     let result = r_str.to_str().unwrap().to_string();
     unsafe { ffi::hams_version_free(c_str) };
     result

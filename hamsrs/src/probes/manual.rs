@@ -52,8 +52,8 @@ impl ProbeManualInner {
     /// Enable the probe
     pub fn enable(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer.
-        let retval = unsafe { ffi::probe_manual_enable(self.c, true) };
-        if retval == 0 {
+        let retval = unsafe { ffi::probe_manual_enable(self.c) };
+        if retval != crate::hamserror::FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to enable Probe".to_string(),
             ));
@@ -64,7 +64,7 @@ impl ProbeManualInner {
     pub fn disable(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_disable(self.c) };
-        if retval == 0 {
+        if retval != crate::hamserror::FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to disable Probe".to_string(),
             ));
@@ -76,7 +76,7 @@ impl ProbeManualInner {
     pub fn toggle(&self) -> Result<(), crate::hamserror::HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_toggle(self.c) };
-        if retval == 0 {
+        if retval != crate::hamserror::FFIEnum::Success as i32 {
             return Err(crate::hamserror::HamsError::Message(
                 "Failed to toggle Probe".to_string(),
             ));
@@ -186,10 +186,13 @@ mod tests {
         probe_manual.disable().unwrap();
         assert!(!probe_manual.check().unwrap());
 
-        probe_manual.toggle().unwrap();
+        probe_manual.enable().unwrap();
         assert!(probe_manual.check().unwrap());
+
         probe_manual.toggle().unwrap();
         assert!(!probe_manual.check().unwrap());
+        probe_manual.toggle().unwrap();
+        assert!(probe_manual.check().unwrap());
 
         drop(probe_manual);
     }

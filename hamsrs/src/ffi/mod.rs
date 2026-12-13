@@ -103,24 +103,24 @@ unsafe extern "C" {
 
     pub fn hams_register_prometheus(
         hams: *mut Hams,
-        my_cb: extern "C" fn(state: *const c_void) -> *const libc::c_char,
+        my_cb: extern "C" fn(state: *const c_void) -> *mut libc::c_char,
         my_cb_free: extern "C" fn(*mut libc::c_char),
         state: *const c_void,
     ) -> i32;
     pub fn hams_deregister_prometheus(hams: *mut Hams) -> i32;
 
-    pub fn hams_version() -> *const libc::c_char;
-    pub fn hams_version_free(ptr: *const libc::c_char);
+    pub fn hams_version() -> *mut libc::c_char;
+    pub fn hams_version_free(ptr: *mut libc::c_char);
 
     pub fn probe_manual_new(name: *const libc::c_char, valid: bool) -> *mut ManualProbe;
     pub fn probe_manual_free(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_boxed(probe: *mut ManualProbe) -> *mut BoxedHealthProbe<'static>;
-    pub fn probe_manual_enable(probe: *mut ManualProbe, valid: bool) -> i32;
+    pub fn probe_manual_enable(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_disable(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_toggle(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_check(probe: *mut ManualProbe) -> i32;
 
-    pub fn probe_kick_new(name: *const libc::c_char, margin: u64) -> *mut KickProbe;
+    pub fn probe_kick_new(name: *const libc::c_char, margin_secs: libc::c_int) -> *mut KickProbe;
     pub fn probe_kick_free(probe: *mut KickProbe) -> i32;
     pub fn probe_kick_boxed(probe: *mut KickProbe) -> *mut BProbe;
     pub fn probe_kick_kick(probe: *mut KickProbe) -> i32;
