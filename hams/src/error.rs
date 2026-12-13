@@ -18,7 +18,7 @@ pub enum FFIEnum {
     CStringError = -2,
     /// AlreadyRunning error
     AlreadyRunning = -3,
-    // NotRunning error
+    /// NotRunning error
     NotRunning = -4,
 }
 

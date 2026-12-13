@@ -74,6 +74,7 @@ pub fn main() -> ExitCode {
         }
         Some(Commands::Start {}) => {
             println!("Starting the service");
+            info!("Webservice prefix: {}", config.webservice.prefix);
 
             let mut hams = Hams::new(config.hams.clone());
             println!("HaMS version: {}", hams.hams_version);

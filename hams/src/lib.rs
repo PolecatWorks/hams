@@ -3,6 +3,7 @@
 //! Provide a FFI interface to health utility funcitons
 
 pub mod error;
+/// Core HaMS service, configuration, health check registry, metrics, and embedded HTTP endpoints
 pub mod hams;
 /// This module provides the health probes
 pub mod probe;
@@ -79,32 +80,12 @@ pub extern "C" fn hams_clear_last_error() {
     ffi_helpers::error_handling::clear_last_error();
 }
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
-///
-/// Register logging for uservice
-/// ```mermaid
-/// sequenceDiagram
-///     participant Main
-///     participant UService
-///     participant Sample01
-///
-///     rect rgba(50,50,255,0.1)
-///     note right of Main: Main register library and SoService
-///
-///     Main->>+UService: so_library_register
-///     UService->>-Main: (SoLibrary)
-///
-///     Main->>+UService: so_service_register_ffi(SoLibrary)
-///     UService->>-Main: (SoService)
-///     end
-/// ```
-///
-/// Initialise the FFI based logging for this crate
+/// Initialise FFI-based logging forwarding for the `hams` shared library.
 #[unsafe(no_mangle)]
 pub extern "C" fn hams_logger_init(param: LogParam) -> i32 {
     // ffi_helpers::null_pointer_check!(param);
     catch_panic!(
-        unsafe { logger_init(param) };
+        logger_init(param);
         info!(
             "Logging registered for {}:{} (PID: {})",
             NAME,
@@ -234,9 +215,9 @@ pub unsafe extern "C" fn hams_register_prometheus(
     // )
 }
 
-/// Degregister promethues from HaMS
+/// Deregister prometheus from HaMS
 ///
-/// https://stackoverflow.com/questions/65762689/how-can-assertunwindsafe-be-used-with-the-catchunwind-future suggests we need to use AssertUnwindSafe to allow the use of async inside the catch_panic
+/// <https://stackoverflow.com/questions/65762689/how-can-assertunwindsafe-be-used-with-the-catchunwind-future> suggests we need to use `AssertUnwindSafe` to allow the use of async inside `catch_panic`.
 ///
 /// # Safety
 #[unsafe(no_mangle)]

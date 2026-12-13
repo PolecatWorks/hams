@@ -5,56 +5,35 @@ version = "0.3.0"
 edition = "2024"
 authors = ["Ben Greene <BenJGreene@gmail.com>"]
 
-
-
-[features]
-default = ["warp"]
-warp = ["dep:warp"]
-
-
 [dependencies]
-log = { version = "~0.4", features = ["release_max_level_info"] }
+async-trait = "~0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 ffi-log2 = { path = "../ffi-log2" }
 ffi_helpers = "~0.3"
+futures-util = { version = "~0.3", default-features = false, features = ["alloc"] }
 libc = "~0.2"
-tokio = { version = "^1", features = ["full"] }
-tokio-util = "~0.7"
-futures = "~0.3"
-serde = { version = "~1.0", features = ['std', 'derive'] }
-serde_json = { version="~1.0" }
-aquamarine = { version =  "~0.6" }
+log = { version = "~0.4", features = ["release_max_level_info"] }
+reqwest = { version = "^0.12", default-features = false }
+serde = { version = "~1.0", features = ["std", "derive"] }
+serde_json = "~1.0"
 thiserror = "~2.0"
-url = { version = "2", features = ["serde"] }
-reqwest = { version = "^0.12", default-features = false, features = ["json"] }
-
+tokio = { version = "^1", features = ["rt", "net", "signal", "time", "sync", "macros"] }
+tokio-util = "~0.7"
 # Remove async-trait when rust supports dynamic dispatch in async Traits: https://blog.rust-lang.org/2023/12/21/async-fn-rpit-in-traits.html
-async-trait = "~0.1"
-
-warp = { version = "^0.4", optional = true , features = ["server", "test"]}
+url = { version = "2", features = ["serde"] }
 
 [build-dependencies]
 cbindgen = "~0.29"
 
-
-[profile.dev]
-rpath = true
-
-
-[profile.release]
-rpath = true
-lto = true
-strip = "debuginfo"
-codegen-units = 1
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-
 [lib]
-crate-type = [ "cdylib", "rlib" ]
+crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
-cargo-tarpaulin = "~0.30"
 criterion = { version = "~0.5", features = ["html_reports"] }
+http-body-util = "0.1"
+reqwest = { version = "^0.12", default-features = false, features = ["json"] }
+tokio = { version = "^1", features = ["io-util", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
 
 [[bench]]
 name = "access"

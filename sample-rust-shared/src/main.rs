@@ -81,6 +81,7 @@ pub fn main() -> ExitCode {
         }
         Some(Commands::Start {}) => {
             println!("Starting the service");
+            info!("Webservice prefix: {}", config.webservice.prefix);
             println!("Sample version: {}:{}", NAME, VERSION);
             let hams_version = hamsrs::hams_version();
             println!("HaMS version: {}", hams_version);

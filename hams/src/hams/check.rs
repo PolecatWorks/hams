@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use futures::future::join_all;
+use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::{
@@ -22,20 +22,6 @@ pub struct HealthCheckResult {
     pub(crate) valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) details: Option<Vec<HealthProbeResult>>,
-}
-
-impl warp::Reply for HealthCheckResult {
-    fn into_response(self) -> warp::reply::Response {
-        warp::reply::with_status(
-            warp::reply::json(&self),
-            if self.valid {
-                warp::http::StatusCode::OK
-            } else {
-                warp::http::StatusCode::SERVICE_UNAVAILABLE
-            },
-        )
-        .into_response()
-    }
 }
 
 #[derive(Debug, Clone)]

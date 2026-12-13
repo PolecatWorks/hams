@@ -6,7 +6,7 @@
 //! Creates function in the main that allows creating of the object that is used to configure the DLL funciton.
 
 use log::{Level, LevelFilter, Log, Metadata, Record, RecordBuilder};
-use std::{fmt, mem::ManuallyDrop};
+use std::{fmt, mem::ManuallyDrop, sync::OnceLock};
 
 /// FFI-safe borrowed Rust &str. Can represents `Option<&str>` by setting ptr to null.
 #[repr(C)]
@@ -99,10 +99,10 @@ impl From<Level> for ExternCLevel {
         }
     }
 }
-impl Into<Level> for ExternCLevel {
+impl From<ExternCLevel> for Level {
     // From ExternCLevel (FFI) to Level (Rust)
-    fn into(self) -> Level {
-        match self {
+    fn from(val: ExternCLevel) -> Self {
+        match val {
             ExternCLevel::Error => Level::Error,
             ExternCLevel::Warn => Level::Warn,
             ExternCLevel::Info => Level::Info,
@@ -149,10 +149,10 @@ impl From<LevelFilter> for ExternCLevelFilter {
         }
     }
 }
-impl Into<LevelFilter> for ExternCLevelFilter {
+impl From<ExternCLevelFilter> for LevelFilter {
     // From ExternCLevelFilter (FFI) to LevelFilter (Rust)
-    fn into(self) -> LevelFilter {
-        match self {
+    fn from(val: ExternCLevelFilter) -> Self {
+        match val {
             ExternCLevelFilter::Off => LevelFilter::Off,
             ExternCLevelFilter::Error => LevelFilter::Error,
             ExternCLevelFilter::Warn => LevelFilter::Warn,
@@ -182,7 +182,7 @@ impl ExternCMetadata {
     /// # Safety
     ///
     /// convert to metadata for use in log functions. Convert from FFI to Metadata
-    pub unsafe fn as_metadata(&self) -> Metadata {
+    pub unsafe fn as_metadata(&self) -> Metadata<'_> {
         let level = self.level;
         let target = self.target.to_str();
         Metadata::builder()
@@ -277,7 +277,7 @@ impl ExternCRecord {
     /// # Safety
     ///
     /// Return the record build for the externCRecord
-    pub unsafe fn as_record_builder(&self) -> RecordBuilder {
+    pub unsafe fn as_record_builder(&self) -> RecordBuilder<'_> {
         let mut builder = Record::builder();
         builder
             // .args(self.message.to_str())
@@ -321,18 +321,15 @@ impl fmt::Debug for LogParam {
 
 struct DLog;
 
-static mut LOGPARAM: Option<LogParam> = None;
+static LOGPARAM: OnceLock<LogParam> = OnceLock::new();
 
 /** init the DLL logging by passing in the references to the implemntation of the logging
  */
 pub fn logger_init(param: LogParam) {
     let level = param.level;
-    unsafe {
-        if LOGPARAM.is_some() {
-            eprint!("log should only init once");
-            return;
-        }
-        LOGPARAM.replace(param);
+    if LOGPARAM.set(param).is_err() {
+        eprint!("log should only init once");
+        return;
     }
     if let Err(err) = log::set_logger(&LOGGER).map(|_| log::set_max_level(level.into())) {
         eprint!("set logger failed:{}", err);
@@ -340,7 +337,7 @@ pub fn logger_init(param: LogParam) {
 }
 
 fn param() -> &'static LogParam {
-    unsafe { LOGPARAM.as_ref() }.unwrap()
+    LOGPARAM.get().expect("ffi-log2 logger not initialized")
 }
 
 /** Log implementation is the definition of the Interfaces used by the log library
@@ -379,13 +376,10 @@ extern "C" fn enabled(meta: ExternCMetadata) -> bool {
 /// via LogParam to the SO logger initialisation funtions.
 extern "C" fn log(ext_record: &ExternCRecord) {
     let mut record_builder = unsafe { ext_record.as_record_builder() };
-
-    match format_args!("{}", unsafe { ext_record.message.to_str() }) {
-        args => {
-            let record = record_builder.args(args).build();
-            log::logger().log(&record);
-        }
-    }
+    let msg = unsafe { ext_record.message.to_str() };
+    let args = format_args!("{msg}");
+    let record = record_builder.args(args).build();
+    log::logger().log(&record);
 }
 
 /// Create a CAPI function for the flush function. This is used by the Dylib Log
@@ -411,6 +405,24 @@ pub fn log_param() -> LogParam {
 mod tests {
     use super::*;
     use log::{Level, LevelFilter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FIRST_LOG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SECOND_LOG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn first_enabled(_meta: ExternCMetadata) -> bool {
+        true
+    }
+
+    extern "C" fn first_log(_record: &ExternCRecord) {
+        FIRST_LOG_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn second_log(_record: &ExternCRecord) {
+        SECOND_LOG_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn noop_flush() {}
 
     #[test]
     fn test_level_conversion() {
@@ -465,5 +477,25 @@ mod tests {
             Into::<LevelFilter>::into(ExternCLevelFilter::from(LevelFilter::Debug)),
             LevelFilter::Debug
         );
+    }
+
+    #[test]
+    fn test_logger_init_once_lock_is_idempotent() {
+        logger_init(LogParam {
+            enabled: first_enabled,
+            log: first_log,
+            flush: noop_flush,
+            level: ExternCLevelFilter::Info,
+        });
+        logger_init(LogParam {
+            enabled: first_enabled,
+            log: second_log,
+            flush: noop_flush,
+            level: ExternCLevelFilter::Debug,
+        });
+
+        log::info!("once_lock_test");
+        assert_eq!(FIRST_LOG_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SECOND_LOG_CALLS.load(Ordering::SeqCst), 0);
     }
 }

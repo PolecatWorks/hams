@@ -1,4 +1,5 @@
 mod check;
+/// Configuration structures and defaults for HaMS and probe policies
 pub mod config;
 mod metrics;
 mod webservice;
@@ -20,7 +21,7 @@ use crate::{
 
 pub use config::ProbePolicy;
 use config::{HamsConfig, TaskConfig};
-use futures::future::join_all;
+use futures_util::future::join_all;
 use libc::c_void;
 use log::{error, info, warn};
 use tokio::signal::unix::signal;
@@ -29,6 +30,10 @@ use std::ffi::CStr;
 use std::fmt;
 use tokio::signal::unix::SignalKind;
 use tokio_util::sync::CancellationToken;
+
+/// Shared list of lifecycle probe tasks paired with retry and timeout configuration.
+pub type LifecycleTaskList = Arc<Mutex<Vec<(Arc<dyn AsyncHealthProbe>, TaskConfig)>>>;
+type WorkerThreadHandle = Arc<Mutex<Option<JoinHandle<Result<(), HamsError>>>>>;
 
 pub(crate) struct CallbackFn(pub Box<dyn Fn() + Send>);
 
@@ -76,9 +81,9 @@ pub struct Hams {
     pub startup: HealthCheck,
 
     /// Configurable startup tasks
-    pub startup_tasks: Arc<Mutex<Vec<(Arc<dyn AsyncHealthProbe>, TaskConfig)>>>,
+    pub startup_tasks: LifecycleTaskList,
     /// Configurable shutdown tasks
-    pub shutdown_tasks: Arc<Mutex<Vec<(Arc<dyn AsyncHealthProbe>, TaskConfig)>>>,
+    pub shutdown_tasks: LifecycleTaskList,
 
     /// Token to stop the background operational service
     cancellation_token: CancellationToken,
@@ -90,7 +95,7 @@ pub struct Hams {
     /// Callback to be called on shutdown
     pub(crate) shutdown_cb: Arc<Mutex<Option<CallbackFn>>>,
     /// joinhandle to wait when shutting down service
-    thread_jh: Arc<Mutex<Option<JoinHandle<Result<(), HamsError>>>>>,
+    thread_jh: WorkerThreadHandle,
 
     /// Callback to be called on prometheus
     pub(crate) prometheus_cb: Arc<Mutex<Option<PrometheusFn>>>,
@@ -135,6 +140,7 @@ impl Hams {
         }
     }
 
+    /// Register a C-ABI shutdown callback invoked when HaMS begins draining or stopping.
     pub fn register_shutdown(
         &self,
         cb: unsafe extern "C" fn(*mut c_void),
@@ -152,6 +158,7 @@ impl Hams {
         Ok(())
     }
 
+    /// Register a native Rust closure invoked when HaMS begins draining or stopping.
     pub fn register_shutdown_closure<F>(&self, cb: F) -> Result<(), HamsError>
     where
         F: Fn() + Send + 'static,
@@ -161,6 +168,7 @@ impl Hams {
         Ok(())
     }
 
+    /// Deregister any active shutdown callback.
     pub fn deregister_shutdown(&self) -> Result<(), HamsError> {
         info!("Remove shutdown from {}", self.name);
 
@@ -168,6 +176,7 @@ impl Hams {
         Ok(())
     }
 
+    /// Register C-ABI Prometheus scrape and free callbacks.
     pub fn register_prometheus(
         &mut self,
         my_cb: extern "C" fn(ptr: *const c_void) -> *mut libc::c_char,
@@ -195,6 +204,7 @@ impl Hams {
         Ok(())
     }
 
+    /// Register a native Rust closure returning additional Prometheus exposition text.
     pub fn register_prometheus_closure<F>(&self, cb: F) -> Result<(), HamsError>
     where
         F: Fn() -> String + Send + 'static,
@@ -212,10 +222,12 @@ impl Hams {
         Ok(())
     }
 
+    /// Insert a probe task executed with retries/timeouts during startup.
     pub fn startup_task_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>, config: TaskConfig) {
         self.startup_tasks.lock().unwrap().push((probe, config));
     }
 
+    /// Insert a probe task executed with retries/timeouts during shutdown.
     pub fn shutdown_task_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>, config: TaskConfig) {
         self.shutdown_tasks.lock().unwrap().push((probe, config));
     }
@@ -435,69 +447,67 @@ impl Hams {
 
     async fn run_tasks(
         &self,
-        tasks_mutex: &Arc<Mutex<Vec<(Arc<dyn AsyncHealthProbe>, TaskConfig)>>>,
+        tasks_mutex: &LifecycleTaskList,
         phase: &str,
     ) -> Result<(), HamsError> {
-        // We use std::sync::Mutex here because we do NOT hold the lock across any .await points.
-        // The critical section below (cloning probes/config and spawning tasks) is purely synchronous
-        // and non-blocking, so the standard Mutex is more efficient than tokio::sync::Mutex.
-        let tasks = tasks_mutex.lock().unwrap();
+        let futures = {
+            let tasks = tasks_mutex.lock().unwrap();
 
-        if tasks.is_empty() {
-            return Ok(());
-        }
+            if tasks.is_empty() {
+                return Ok(());
+            }
 
-        info!("Running {} {} tasks", tasks.len(), phase);
+            info!("Running {} {} tasks", tasks.len(), phase);
 
-        let mut futures = Vec::new();
+            let mut futures = Vec::with_capacity(tasks.len());
 
-        for (probe, config) in tasks.iter() {
-            let probe = probe.clone();
-            let config = *config;
-            let phase = phase.to_string();
+            for (probe, config) in tasks.iter() {
+                let probe = probe.clone();
+                let config = *config;
+                let phase = phase.to_string();
 
-            futures.push(tokio::spawn(async move {
-                let mut attempts = 0;
-                let timeout_duration = std::time::Duration::from_millis(config.timeout_ms);
+                futures.push(tokio::spawn(async move {
+                    let mut attempts = 0;
+                    let timeout_duration = std::time::Duration::from_millis(config.timeout_ms);
 
-                loop {
-                    attempts += 1;
+                    loop {
+                        attempts += 1;
 
-                    let check_future = probe.check(SystemTime::now());
-                    let result = tokio::time::timeout(timeout_duration, check_future).await;
+                        let check_future = probe.check(SystemTime::now());
+                        let result = tokio::time::timeout(timeout_duration, check_future).await;
 
-                    let success = match result {
-                        Ok(Ok(true)) => true,
-                        Ok(Ok(false)) => false,
-                        Ok(Err(_)) => false,
-                        Err(_) => false, // Timeout
-                    };
+                        let success = match result {
+                            Ok(Ok(true)) => true,
+                            Ok(Ok(false)) => false,
+                            Ok(Err(_)) => false,
+                            Err(_) => false, // Timeout
+                        };
 
-                    if success {
-                        info!("Task {}/{} succeeded", phase, probe.name());
-                        return Ok(());
-                    } else {
-                        if attempts >= config.retries {
-                            error!(
-                                "Task {}/{} failed after {} attempts",
-                                phase,
-                                probe.name(),
-                                attempts
-                            );
-                            return Err(HamsError::Message(format!(
-                                "Task {} failed",
-                                probe.name()
-                            )));
+                        if success {
+                            info!("Task {}/{} succeeded", phase, probe.name());
+                            return Ok(());
+                        } else {
+                            if attempts >= config.retries {
+                                error!(
+                                    "Task {}/{} failed after {} attempts",
+                                    phase,
+                                    probe.name(),
+                                    attempts
+                                );
+                                return Err(HamsError::Message(format!(
+                                    "Task {} failed",
+                                    probe.name()
+                                )));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(config.sleep_ms))
+                                .await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(config.sleep_ms)).await;
                     }
-                }
-            }));
-        }
+                }));
+            }
 
-        // Explicitly drop the lock before we await anything.
-        // This ensures we don't hold a sync mutex across an await point.
-        drop(tasks);
+            futures
+        };
 
         let results = join_all(futures).await;
 
@@ -505,7 +515,7 @@ impl Hams {
             match res {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(HamsError::JoinError(e.into())),
+                Err(e) => return Err(HamsError::JoinError(e)),
             }
         }
 
@@ -674,7 +684,6 @@ impl Hams {
     }
 }
 
-#[cfg(feature = "warp")]
 /**
 Bind the TCP listener and start serving the operational HTTP API on it.
 Returns the resolved local socket address alongside the server task handle.
@@ -685,17 +694,21 @@ pub async fn webservice(
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), HamsError> {
     use webservice::hams_service;
 
-    let api = hams_service(hams.clone());
+    let router = hams_service(hams.clone());
 
     let listener = tokio::net::TcpListener::bind(hams.address).await?;
     let bound_addr = listener.local_addr()?;
 
-    let server = warp::serve(api)
-        .incoming(listener)
-        .graceful(ct.cancelled_owned());
-
     info!("Serving HaMS ({}) on address {}", hams.name, bound_addr);
-    Ok((bound_addr, tokio::task::spawn(server.run())))
+    let handle = tokio::task::spawn(async move {
+        if let Err(err) = axum::serve(listener, router)
+            .with_graceful_shutdown(ct.cancelled_owned())
+            .await
+        {
+            error!("HaMS HTTP server exited with error: {err}");
+        }
+    });
+    Ok((bound_addr, handle))
 }
 
 #[cfg(test)]
@@ -763,8 +776,10 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn obj_hams_start_stop() {
-        let mut config = HamsConfig::default();
-        config.address = "0.0.0.0:0".parse().unwrap();
+        let config = HamsConfig {
+            address: "0.0.0.0:0".parse().unwrap(),
+            ..HamsConfig::default()
+        };
         let mut hams = Hams::new(config);
         hams.start().expect("Started");
         thread::sleep(Duration::from_secs(1));
@@ -866,8 +881,10 @@ mod tests {
     /// Test that startup and shutdown tasks actually run
     #[test]
     fn test_startup_shutdown_execution() {
-        let mut config = HamsConfig::default();
-        config.address = "0.0.0.0:0".parse().unwrap();
+        let config = HamsConfig {
+            address: "0.0.0.0:0".parse().unwrap(),
+            ..HamsConfig::default()
+        };
         let mut hams = Hams::new(config);
 
         // We use a manual probe that starts "true" (healthy)

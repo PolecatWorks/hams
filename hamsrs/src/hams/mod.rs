@@ -21,7 +21,7 @@ type PrometheusCallback = Box<dyn Fn() -> String + Send + Sync + 'static>;
 /// Hams is an FFI struct to opaquely handle the object that was created by the Hams API.
 ///
 /// This allows the developer to use the Hams C API using safe rust.
-/// Following this example of wrapping the pointer: https://medium.com/dwelo-r-d/wrapping-unsafe-c-libraries-in-rust-d75aeb283c65
+/// Following this example of wrapping the pointer: <https://medium.com/dwelo-r-d/wrapping-unsafe-c-libraries-in-rust-d75aeb283c65>
 pub struct Hams {
     // This pointer must never be allowed to leave the struct
     c: *mut ffi::Hams,
@@ -820,7 +820,7 @@ mod tests {
         let hams = Hams::new(ct.clone(), &config).unwrap();
 
         assert_eq!(hams.bound_port().unwrap(), None);
-        assert_eq!(hams.is_draining().unwrap(), false);
+        assert!(!hams.is_draining().unwrap());
         assert!(matches!(hams.drain(), Err(HamsError::NotRunning)));
 
         hams.start().unwrap();
@@ -850,14 +850,14 @@ mod tests {
         // Trigger drain via Kubernetes preStop endpoint
         assert!(http_get("/hams/shutdown").contains("200 OK"));
         assert!(ct.is_cancelled());
-        assert_eq!(hams.is_draining().unwrap(), true);
+        assert!(hams.is_draining().unwrap());
         assert!(http_get("/hams/ready").contains("503 Service Unavailable"));
         assert!(http_get("/hams/alive").contains("200 OK"));
 
         // Stop cleanly from Draining
         hams.stop().unwrap();
         assert_eq!(hams.bound_port().unwrap(), None);
-        assert_eq!(hams.is_draining().unwrap(), false);
+        assert!(!hams.is_draining().unwrap());
 
         // Synchronous bind failure forwards detailed FFI error
         let blocker = TcpListener::bind("127.0.0.1:0").unwrap();

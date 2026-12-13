@@ -112,9 +112,9 @@ impl Probe for ProbeManual {
 
 impl ProbeManual {
     /// Construct a new manual probe
-    pub fn new<S: Into<String>>(name: S, valid: bool) -> Result<ProbeManual, HamsError>
+    pub fn new<S>(name: S, valid: bool) -> Result<ProbeManual, HamsError>
     where
-        S: std::fmt::Display,
+        S: Into<String> + std::fmt::Display,
     {
         Ok(ProbeManual {
             inner: Arc::new(ProbeManualInner::new(name, valid)?),

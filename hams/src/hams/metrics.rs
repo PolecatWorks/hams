@@ -261,12 +261,12 @@ pub(crate) fn merge_prometheus_metrics(builtin: &str, host: Option<&str>) -> Str
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    if let Some(host_metrics) = host {
-        if !host_metrics.is_empty() {
-            out.push_str(host_metrics);
-            if !host_metrics.ends_with('\n') {
-                out.push('\n');
-            }
+    if let Some(host_metrics) = host
+        && !host_metrics.is_empty()
+    {
+        out.push_str(host_metrics);
+        if !host_metrics.ends_with('\n') {
+            out.push('\n');
         }
     }
     out

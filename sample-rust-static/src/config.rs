@@ -10,12 +10,12 @@ use figment::{
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct WebServiceConfig {
-    prefix: String,
+    pub prefix: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
-    webservice: WebServiceConfig,
+    pub webservice: WebServiceConfig,
     #[serde(default)]
     pub hams: HamsConfig,
 }
