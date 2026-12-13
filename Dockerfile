@@ -26,7 +26,10 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 FROM buildcacherelease AS build
 COPY . .
-RUN cargo test -p hams -p hamsrs
+RUN cargo build -p hams \
+    && mkdir -p target/lib \
+    && cp target/debug/libhams.so target/lib/libhams.so \
+    && LD_LIBRARY_PATH=/app/target/lib cargo test -p hams -p hamsrs
 RUN cargo build --release -p hams
 
 # We do not need the Rust toolchain to run the binary!

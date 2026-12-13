@@ -38,6 +38,7 @@ jobs:
               - 'hams/**'
               - 'hamsrs/**'
               - 'ffi-log2/**'
+              - 'Dockerfile'
               - '.github/workflows/docker-publish.yml'
 
   build:

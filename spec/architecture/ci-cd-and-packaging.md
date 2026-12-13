@@ -65,7 +65,7 @@ The root `Dockerfile` packages the compiled Linux shared object for downstream m
 1. **`chef` / `planner`**: Uses `lukemathwalker/cargo-chef:latest-rust-1` to generate `recipe.json`.
 2. **`dev`**: Installs `cargo-watch` and cooks debug dependencies for containerized development.
 3. **`buildcacherelease`**: Cooks release dependencies (`cargo chef cook --release`).
-4. **`build`**: Copies source, executes `cargo test -p hams -p hamsrs`, and builds `cargo build --release -p hams` (LTO enabled, debuginfo stripped, `codegen-units = 1`).
+4. **`build`**: Copies source, builds `hams` and stages `target/lib/libhams.so`, runs `LD_LIBRARY_PATH=/app/target/lib cargo test -p hams -p hamsrs`, and builds `cargo build --release -p hams` (LTO enabled, debuginfo stripped, `codegen-units = 1`).
 5. **`runtime` (`FROM scratch`)**: Exports only `/usr/local/lib/libhams.so` as a minimal, zero-dependency multi-arch OCI artifact (`ghcr.io/polecatworks/hams`) that downstream service Dockerfiles can copy directly via `COPY --from=ghcr.io/polecatworks/hams:latest /usr/local/lib/libhams.so /usr/local/lib/`.
 
 ---
@@ -74,7 +74,7 @@ The root `Dockerfile` packages the compiled Linux shared object for downstream m
 
 - **`rust.yml`**: Runs on `pull_request` to `main` on `ubuntu-latest`. Caches `**/target`, builds `hams` and stages `target/lib/libhams.so`, then runs `cargo build --verbose` and `cargo test --verbose`.
 - **`docker-publish.yml`**: Runs on `push` and `pull_request` to `main`.
-  - Uses `dorny/paths-filter@v3` watching `hams/**`, `hamsrs/**`, `ffi-log2/**`, and `.github/workflows/docker-publish.yml`.
+  - Uses `dorny/paths-filter@v3` watching `hams/**`, `hamsrs/**`, `ffi-log2/**`, `Dockerfile`, and `.github/workflows/docker-publish.yml`.
   - Builds natively on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) with GitHub Actions Buildx cache (`type=gha`).
   - Pushes digests to `ghcr.io/polecatworks/hams/dev` on PRs and `ghcr.io/polecatworks/hams` on `main`, then merges a multi-arch OCI manifest index tagged with `main`, `latest`, and full commit `sha`.
 
