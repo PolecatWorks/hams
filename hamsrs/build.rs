@@ -28,5 +28,13 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+
+    // For debug/test builds (including rustdoc doctests executed from /tmp), also embed the
+    // staged workspace target/lib path so `cargo test` works without requiring LD_LIBRARY_PATH.
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        let target_lib = Path::new(&dir).join("../target/lib");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", target_lib.display());
+    }
 }
 // rustflags = ["-C", "link-args=-Wl,-rpath,$ORIGIN/../lib/"]

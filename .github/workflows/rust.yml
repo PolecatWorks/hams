@@ -30,5 +30,7 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run tests
+      env:
+        LD_LIBRARY_PATH: ${{ github.workspace }}/target/lib
       run: cargo test --verbose
       # https://github.com/DataDog/libdatadog/actions/runs/6962141169/workflow
