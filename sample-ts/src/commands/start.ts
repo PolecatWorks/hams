@@ -12,7 +12,7 @@ export const handler = async (_argv: Arguments<Options>): Promise<void> => {
     initLogger();
     console.log(`libhams version: ${hamsVersion()}`);
 
-    const hams = new Hams('sample-ts', '0.1.0', '127.0.0.1:18089', true);
+    const hams = new Hams('sample-ts', '0.1.0', '127.0.0.1:0', true);
     const manual = new ManualProbe('ts_manual', false);
     const kick = new KickProbe('ts_kick', 5000);
 
@@ -23,7 +23,8 @@ export const handler = async (_argv: Arguments<Options>): Promise<void> => {
         hams.insertStartup(manual.boxed());
         hams.insertAlive(kick.boxed());
 
-        hams.start();
+        await hams.start();
+        console.log(`HaMS listening on port: ${hams.boundPort()}`);
         console.log(`manual probe state: ${manual.check()}`);
         kick.kick();
     } finally {

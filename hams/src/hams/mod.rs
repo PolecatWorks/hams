@@ -4,7 +4,11 @@ mod webservice;
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::SystemTime,
 };
@@ -16,7 +20,7 @@ use crate::{
 use config::{HamsConfig, TaskConfig};
 use futures::future::join_all;
 use libc::c_void;
-use log::{error, info};
+use log::{error, info, warn};
 use tokio::signal::unix::signal;
 
 use std::ffi::CStr;
@@ -54,6 +58,8 @@ pub struct Hams {
 
     /// Provide the address on which to serve the HaMS readyness and liveness
     address: SocketAddr,
+    /// Actual bound socket address once the operational listener has started
+    bound_address: Arc<Mutex<Option<SocketAddr>>>,
 
     /// preflights run successfully before the service starts
     pub preflights: HealthCheck,
@@ -72,8 +78,12 @@ pub struct Hams {
     /// Configurable shutdown tasks
     pub shutdown_tasks: Arc<Mutex<Vec<(Arc<dyn AsyncHealthProbe>, TaskConfig)>>>,
 
-    /// Token to cancel the service
+    /// Token to stop the background operational service
     cancellation_token: CancellationToken,
+    /// Whether HaMS is in graceful traffic-drain state (readiness -> 503, liveness remains active)
+    draining: Arc<AtomicBool>,
+    /// Ensures the registered host shutdown callback fires at most once per start/stop lifecycle
+    shutdown_triggered: Arc<AtomicBool>,
 
     /// Callback to be called on shutdown
     pub(crate) shutdown_cb: Arc<Mutex<Option<CallbackFn>>>,
@@ -91,7 +101,7 @@ impl Hams {
     ///
     /// * 'name' - A string slice that holds the name of the HaMS
     pub fn new(config: HamsConfig) -> Hams {
-        // Create a new CancellationToken and then cancel it so it cannot be used further but needs to be replaced
+        // Create a new CancellationToken and then cancel it so it cannot be used further until start()
         let ct = CancellationToken::new();
         ct.cancel();
         Hams {
@@ -103,7 +113,10 @@ impl Hams {
             thread_jh: Arc::new(Mutex::new(None)),
 
             cancellation_token: ct,
+            draining: Arc::new(AtomicBool::new(false)),
+            shutdown_triggered: Arc::new(AtomicBool::new(false)),
             address: config.address,
+            bound_address: Arc::new(Mutex::new(None)),
 
             preflights: HealthCheck::new("preflights"),
             shutdowns: HealthCheck::new("shutdowns"),
@@ -205,54 +218,122 @@ impl Hams {
         self.shutdown_tasks.lock().unwrap().push((probe, config));
     }
 
-    pub fn start(&mut self) -> Result<(), HamsError> {
-        info!("Starting HaMS {}", self.name);
+    /// Return the actual bound socket address while running or draining, or `None` when stopped.
+    pub fn bound_address(&self) -> Option<SocketAddr> {
+        self.bound_address.lock().ok().and_then(|guard| *guard)
+    }
 
-        if !self.cancellation_token.is_cancelled() {
-            return Err(HamsError::AlreadyRunning);
+    /// Return the actual bound TCP port while running or draining, or `None` when stopped.
+    pub fn bound_port(&self) -> Option<u16> {
+        self.bound_address().map(|addr| addr.port())
+    }
+
+    /// Return `true` if HaMS is currently in the graceful traffic-drain state.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Programmatically transition a running HaMS instance into the `Draining` state.
+    ///
+    /// Readiness endpoints immediately return `503 Service Unavailable`, liveness remains active,
+    /// and the registered host shutdown callback is invoked at most once per start/stop lifecycle.
+    pub fn drain(&self) -> Result<(), HamsError> {
+        if self.thread_jh.lock()?.is_none() {
+            return Err(HamsError::NotRunning);
         }
-        self.cancellation_token = CancellationToken::new();
+        self.trigger_drain()
+    }
 
-        // Create a clone of self to be owned by the thread
-        let mut self_thread = self.clone();
-        info!("Original thread: {:?}", thread::current().id());
-
-        // Create a new thread into which we will create the HaMS service using Tokio runtime
-        let thread_hams = thread::spawn(move || {
-            info!("HaMS thread: {:?}", thread::current().id());
-
-            run_in_tokio(self_thread.start_async(self_thread.cancellation_token.clone()))
-        });
-
-        *self.thread_jh.lock()? = Some(thread_hams);
-
+    /// Enter `Draining` and invoke the registered host shutdown callback at most once per lifecycle.
+    pub(crate) fn trigger_drain(&self) -> Result<(), HamsError> {
+        self.draining.store(true, Ordering::SeqCst);
+        if self
+            .shutdown_triggered
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let cb_lock = self.shutdown_cb.lock()?;
+            Hams::call_shutdown_callback(cb_lock.as_ref())?;
+        }
         Ok(())
     }
 
+    /// Start HaMS synchronously: runs preflights, startup tasks, and binds the HTTP listener
+    /// before returning `Ok(())`. On failure, joins the worker thread and leaves state `Stopped`.
+    pub fn start(&mut self) -> Result<(), HamsError> {
+        info!("Starting HaMS {}", self.name);
+
+        if self.thread_jh.lock()?.is_some() {
+            return Err(HamsError::AlreadyRunning);
+        }
+
+        self.draining.store(false, Ordering::SeqCst);
+        self.shutdown_triggered.store(false, Ordering::SeqCst);
+        *self.bound_address.lock()? = None;
+        self.cancellation_token = CancellationToken::new();
+
+        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<SocketAddr, HamsError>>(1);
+
+        // Create a clone of self to be owned by the background thread
+        let mut self_thread = self.clone();
+        info!("Original thread: {:?}", thread::current().id());
+
+        // Spawn dedicated background thread hosting HaMS's isolated Tokio runtime
+        let thread_hams = thread::spawn(move || {
+            info!("HaMS thread: {:?}", thread::current().id());
+
+            run_in_tokio(
+                self_thread.start_async(self_thread.cancellation_token.clone(), startup_tx),
+            )
+        });
+
+        match startup_rx.recv() {
+            Ok(Ok(_bound_addr)) => {
+                *self.thread_jh.lock()? = Some(thread_hams);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.cancellation_token.cancel();
+                let _ = thread_hams.join();
+                *self.bound_address.lock()? = None;
+                self.draining.store(false, Ordering::SeqCst);
+                self.shutdown_triggered.store(false, Ordering::SeqCst);
+                Err(e)
+            }
+            Err(_) => {
+                self.cancellation_token.cancel();
+                let _ = thread_hams.join();
+                *self.bound_address.lock()? = None;
+                self.draining.store(false, Ordering::SeqCst);
+                self.shutdown_triggered.store(false, Ordering::SeqCst);
+                Err(HamsError::JoinError2)
+            }
+        }
+    }
+
+    /// Stop HaMS cleanly from either `Running` or `Draining`.
     pub fn stop(&mut self) -> Result<(), HamsError> {
         info!("Stopping hams {}", self.name);
 
-        // Check if the cancellation token is already cancelled
-        if self.cancellation_token.is_cancelled() {
-            return Err(HamsError::NotRunning);
-        }
-
-        // get the thread join handle and wait for it to finish
-        let mut temp_thread = self.thread_jh.lock()?;
-
-        let thread = (*temp_thread).take().ok_or(HamsError::NoThread)?;
+        // Extract join handle atomically; None means already Stopped.
+        let thread = self.thread_jh.lock()?.take().ok_or(HamsError::NotRunning)?;
 
         info!("Got thread to wait on");
 
+        self.draining.store(true, Ordering::SeqCst);
         self.cancellation_token.cancel();
         info!("Sent CT");
 
-        // The ? operator returns the error if the thread join fails. The resultant return is still a result as the
-        // thread itself has an Result return
-        thread.join().map_err(|_e| {
+        let join_res = thread.join().map_err(|_e| {
             info!("Thread join error");
             HamsError::JoinError2
-        })?
+        });
+
+        *self.bound_address.lock()? = None;
+        self.draining.store(false, Ordering::SeqCst);
+        self.shutdown_triggered.store(false, Ordering::SeqCst);
+
+        join_res?
     }
 
     /// Insert probe to alive checks. Use BoxedHealthProbe to allow for FFI
@@ -384,60 +465,134 @@ impl Hams {
         Ok(())
     }
 
-    async fn start_async(&mut self, ct: CancellationToken) -> Result<(), HamsError> {
+    async fn start_async(
+        &mut self,
+        ct: CancellationToken,
+        startup_tx: mpsc::SyncSender<Result<SocketAddr, HamsError>>,
+    ) -> Result<(), HamsError> {
         info!("Starting ASYNC");
 
-        // Run preflight checks. These must all pass before we continue.
+        // Run preflight checks. These must all pass before we bind the listener.
         let preflight_results = self.preflights.check(SystemTime::now()).await;
         if !preflight_results.valid {
             error!("Preflight checks failed: {:?}", preflight_results);
+            let _ = startup_tx.send(Err(HamsError::PreflightCheck));
             return Err(HamsError::PreflightCheck);
         }
 
-        self.run_tasks(&self.startup_tasks, "Startup").await?;
+        if let Err(e) = self.run_tasks(&self.startup_tasks, "Startup").await {
+            let msg = e.to_string();
+            let _ = startup_tx.send(Err(e));
+            return Err(HamsError::Message(msg));
+        }
 
-        // Put code here to spawn the service parts (ie hams service)
-        // for each service get a channel to allow us to shut it down
-        // and when spawning save the handle to allow us to wait on it finishing.
+        let (bound_addr, mut hams_webservice) = match webservice(self.clone(), ct.clone()).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = startup_tx.send(Err(e));
+                return Err(HamsError::Message(msg));
+            }
+        };
 
-        let hams_webservice = webservice(self.clone(), ct.clone()).await;
+        if let Ok(mut guard) = self.bound_address.lock() {
+            *guard = Some(bound_addr);
+        }
 
-        let my_shutdown_cb = self.shutdown_cb.clone();
+        let mut sig_interrupt = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(e) => {
+                ct.cancel();
+                let _ = hams_webservice.await;
+                let msg = e.to_string();
+                let _ = startup_tx.send(Err(HamsError::IoError(e)));
+                return Err(HamsError::Message(msg));
+            }
+        };
+        let mut sig_terminate = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                ct.cancel();
+                let _ = hams_webservice.await;
+                let msg = e.to_string();
+                let _ = startup_tx.send(Err(HamsError::IoError(e)));
+                return Err(HamsError::Message(msg));
+            }
+        };
+        let mut sig_quit = match signal(SignalKind::quit()) {
+            Ok(s) => s,
+            Err(e) => {
+                ct.cancel();
+                let _ = hams_webservice.await;
+                let msg = e.to_string();
+                let _ = startup_tx.send(Err(HamsError::IoError(e)));
+                return Err(HamsError::Message(msg));
+            }
+        };
+        let mut sig_hup = match signal(SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(e) => {
+                ct.cancel();
+                let _ = hams_webservice.await;
+                let msg = e.to_string();
+                let _ = startup_tx.send(Err(HamsError::IoError(e)));
+                return Err(HamsError::Message(msg));
+            }
+        };
+        info!("registered signal handlers: INT, TERM, QUIT, HUP");
 
-        info!("Starting Tokio spawn");
-
-        let mut sig_terminate = signal(SignalKind::terminate())?;
-        let mut sig_quit = signal(SignalKind::quit())?;
-        let mut sig_hup = signal(SignalKind::hangup())?;
-        info!("registered signal handlers: TERM, QUIT, HUP");
+        // Unblock Hams::start() now that startup gates passed, listener is bound, and signals are armed.
+        let _ = startup_tx.send(Ok(bound_addr));
 
         info!("Waiting on signal handlers");
-        tokio::select! {
-            ws = hams_webservice => {
-                info!("Hams webservice completed");
-                ws?;
-            },
-            _ = ct.cancelled() => {
-                info!("Cancellation Token cancelled");
-            },
-            _ = tokio::signal::ctrl_c() => {
-                info!("Received ctrl-c signal: {:?}", my_shutdown_cb);
-            },
-            _ = sig_terminate.recv() => {
-                info!("Received SIGTERM");
-            },
-            _ = sig_quit.recv() => {
-                info!("Received SIGQUIT");
-            },
-            _ = sig_hup.recv() => {
-                info!("Received SIGHUP");
-            },
-        };
+        let mut webservice_completed = false;
+        loop {
+            tokio::select! {
+                ws = &mut hams_webservice => {
+                    info!("Hams webservice completed");
+                    webservice_completed = true;
+                    ws?;
+                    break;
+                },
+                _ = ct.cancelled() => {
+                    info!("Cancellation Token cancelled");
+                    break;
+                },
+                Some(_) = sig_interrupt.recv() => {
+                    info!("Received SIGINT -> entering draining state");
+                    if let Err(e) = self.trigger_drain() {
+                        warn!("Shutdown callback error during SIGINT drain: {e}");
+                    }
+                },
+                Some(_) = sig_terminate.recv() => {
+                    info!("Received SIGTERM -> entering draining state");
+                    if let Err(e) = self.trigger_drain() {
+                        warn!("Shutdown callback error during SIGTERM drain: {e}");
+                    }
+                },
+                Some(_) = sig_quit.recv() => {
+                    info!("Received SIGQUIT -> entering draining state");
+                    if let Err(e) = self.trigger_drain() {
+                        warn!("Shutdown callback error during SIGQUIT drain: {e}");
+                    }
+                },
+                Some(_) = sig_hup.recv() => {
+                    info!("Received SIGHUP -> entering draining state");
+                    if let Err(e) = self.trigger_drain() {
+                        warn!("Shutdown callback error during SIGHUP drain: {e}");
+                    }
+                },
+            }
+        }
         info!("Signal handlers completed");
-        // Send ct.cancel() in case we exited the select based on a signal
         ct.cancel();
 
-        Hams::call_shutdown_callback(my_shutdown_cb.lock()?.as_ref())?;
+        if !webservice_completed {
+            let _ = hams_webservice.await;
+        }
+
+        // Ensure host shutdown callback has fired at most once even on direct stop().
+        self.trigger_drain()?;
 
         self.run_tasks(&self.shutdown_tasks, "Shutdown").await?;
 
@@ -473,21 +628,26 @@ impl Hams {
 
 #[cfg(feature = "warp")]
 /**
-Start the port listening and exposing the service on it
+Bind the TCP listener and start serving the operational HTTP API on it.
+Returns the resolved local socket address alongside the server task handle.
 */
-pub async fn webservice<'a>(hams: Hams, ct: CancellationToken) -> tokio::task::JoinHandle<()> {
+pub async fn webservice(
+    hams: Hams,
+    ct: CancellationToken,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), HamsError> {
     use webservice::hams_service;
 
     let api = hams_service(hams.clone());
 
-    let server = warp::serve(api)
-        .bind(hams.address)
-        .await
-        .graceful(ct.cancelled_owned());
-    // .run().await;
+    let listener = tokio::net::TcpListener::bind(hams.address).await?;
+    let bound_addr = listener.local_addr()?;
 
-    info!("Serving HaMS ({}) on address {}", hams.name, hams.address);
-    tokio::task::spawn(server.run())
+    let server = warp::serve(api)
+        .incoming(listener)
+        .graceful(ct.cancelled_owned());
+
+    info!("Serving HaMS ({}) on address {}", hams.name, bound_addr);
+    Ok((bound_addr, tokio::task::spawn(server.run())))
 }
 
 #[cfg(test)]

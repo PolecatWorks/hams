@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md)
+- **Related Specs**: [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [06-graceful-drain-and-synchronous-bind-spec.md](../specs/06-graceful-drain-and-synchronous-bind-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]
@@ -38,19 +38,19 @@ sequenceDiagram
     participant HaMS as HaMS Runtime
     participant Deps as External Dependencies
 
-    App->>HaMS: Configure identity, operational port, probes & tasks
+    App->>HaMS: Configure identity, operational address, probes & tasks
     App->>HaMS: Register shutdown & metrics callbacks
     App->>HaMS: Start HaMS
 
     rect rgb(220, 245, 220)
-        Note over HaMS,Deps: Startup Gate
+        Note over HaMS,Deps: Synchronous Startup Gate
         HaMS->>Deps: Run preflight checks & parallel startup tasks (with retries/timeouts)
         Deps-->>HaMS: Dependencies healthy
+        HaMS->>HaMS: Bind dedicated operational HTTP listener
     end
+    HaMS-->>App: Start succeeded (listener ready & bound port available)
 
-    HaMS->>HaMS: Start dedicated operational HTTP server
-
-    loop Steady State
+    loop Steady State (Running)
         Orchestrator->>HaMS: Query liveness, readiness, or startup health
         HaMS->>Deps: Evaluate registered probes concurrently
         HaMS-->>Orchestrator: Healthy (200) or Unhealthy (503) + optional probe breakdown
@@ -59,22 +59,31 @@ sequenceDiagram
         HaMS-->>Orchestrator: Prometheus metrics or version metadata
     end
 
-    alt OS Signal (SIGTERM/SIGINT/SIGQUIT/SIGHUP) or HTTP Shutdown Trigger or Host Stop
-        Orchestrator->>HaMS: Signal or shutdown request
-        HaMS->>App: Trigger registered host shutdown callback
+    alt OS Signal (SIGTERM/SIGINT/SIGQUIT/SIGHUP) or HTTP Shutdown Trigger or Programmatic Drain
+        Orchestrator->>HaMS: Signal or pre-stop shutdown request
+        rect rgb(255, 243, 214)
+            Note over App,HaMS: Graceful Traffic-Drain State
+            HaMS->>HaMS: Enter draining state (readiness -> 503; liveness, metrics & version remain active)
+            HaMS->>App: Trigger registered host shutdown callback (at most once)
+            Orchestrator->>HaMS: Readiness probe -> 503 (pod removed from service endpoints)
+            Orchestrator->>HaMS: Liveness probe -> 200 (pod stays alive while draining)
+            App->>App: Drain in-flight business requests & workers
+        end
+        App->>HaMS: Stop HaMS
         rect rgb(250, 225, 225)
-            Note over HaMS,Deps: Graceful Teardown
+            Note over HaMS,Deps: Final Teardown
+            HaMS->>HaMS: Stop operational HTTP listener gracefully
             HaMS->>Deps: Run parallel shutdown tasks & final shutdown checks
             Deps-->>HaMS: Teardown complete
         end
-        HaMS->>HaMS: Stop operational HTTP server cleanly
+        HaMS-->>App: Stop completed cleanly
     end
 ```
 
 ### Key Capabilities
-- **Dedicated Operational Listener**: Runs an embedded, lightweight HTTP server on its own configurable network address, decoupled from the host application's primary business-logic port so health and telemetry remain responsive even while the main service boots or drains.
+- **Dedicated Operational Listener with Synchronous Bind Verification**: Runs an embedded, lightweight HTTP server on its own configurable network address (including ephemeral port zero for dynamic allocation), decoupled from the host application's primary business-logic port. Starting HaMS completes preflight checks, startup tasks, and socket binding synchronously before returning control so startup failures fail fast and the actual bound port is immediately queryable.
 - **Three-Tier Kubernetes Probe Registry**: Supports independent probe collections for **Liveness** (is the process healthy?), **Readiness** (can the pod accept traffic?), and **Startup** (has initialization completed?), with dynamic probe registration and removal at runtime.
-- **Summary & Diagnostic Verbose Health Reporting**: Provides fast pass/fail aggregate health endpoints for orchestrators alongside verbose endpoints that enumerate every registered probe's name and individual pass/fail status for rapid incident triage.
+- **Summary & Diagnostic Verbose Health Reporting**: Provides fast pass/fail aggregate health endpoints for orchestrators alongside verbose endpoints that enumerate every registered probe's name and individual pass/fail status (including an explicit draining indicator when shutting down) for rapid incident triage.
 - **Built-In & Extensible Probe Types**:
   - **Manual Probe**: Explicitly enabled, disabled, or toggled by host code (e.g., marking readiness only after caches or database pools initialize).
   - **Watchdog (Kick) Probe**: Dead-man's-handle timer that transitions to unhealthy if the host application fails to refresh ("kick") it within a configured margin.
@@ -82,11 +91,11 @@ sequenceDiagram
   - **DNS Resolution Probe**: Verifies that a target hostname resolves cleanly.
   - **TCP Socket Probe**: Verifies TCP connectivity to a target host and port within a timeout.
   - **Custom Host Probes**: Allows host applications to supply domain-specific health logic that integrates seamlessly alongside built-in probes.
-- **Lifecycle Event Hooks & Parallel Tasks**:
+- **Lifecycle Event Hooks, Graceful Drain & Parallel Tasks**:
   - **Preflight & Startup Tasks**: Executes prerequisite checks and parallel retryable startup tasks (each with configurable retry count, backoff delay, and per-attempt timeout) before opening the operational server.
-  - **Signal & Remote Shutdown Orchestration**: Listens for standard Unix termination signals (terminate, interrupt, quit, hangup) as well as an explicit HTTP shutdown trigger and programmatic stop calls.
-  - **Host Shutdown Event Callback**: Notifies the host application immediately upon shutdown so it can drain traffic and cancel background workers.
-  - **Shutdown Tasks & Final Checks**: Runs parallel retryable teardown tasks and final shutdown checks before releasing the operational listener.
+  - **Graceful Traffic-Drain Mode**: Upon receiving a Unix termination signal (terminate, interrupt, quit, hangup), an HTTP shutdown request (such as a Kubernetes pre-stop hook), or a programmatic drain call, HaMS enters a draining state where readiness immediately reports unhealthy (`503`) while liveness, metrics, and version endpoints remain available so Kubernetes can remove the pod from load balancers without killing in-flight work.
+  - **At-Most-Once Host Shutdown Event Callback**: Notifies the host application immediately and at most once per lifecycle when draining or stopping begins, preventing duplicate teardown invocations when both a pre-stop hook and a termination signal arrive.
+  - **Shutdown Tasks & Final Checks**: When the host invokes stop after draining, HaMS gracefully closes the operational listener and runs parallel retryable teardown tasks and final shutdown checks before returning cleanly.
 - **Service Identity & Metrics Exposition**: Reports both the host application's name/version and the embedded HaMS library's name/version, and serves Prometheus-formatted metrics produced dynamically by a host-registered callback.
 
 ---
@@ -94,19 +103,24 @@ sequenceDiagram
 ## 4. Product Invariants & Caller / Operator Edge States
 
 ### Behavioral Invariants
-- **All-or-Nothing Aggregate Health**: A health tier (alive, ready, or startup) reports healthy if and only if *every* probe registered in that tier succeeds concurrently.
+- **All-or-Nothing Aggregate Health**: A health tier (alive, ready, or startup) reports healthy if and only if *every* probe registered in that tier succeeds concurrently—and for readiness, only when the instance is **not** in the draining state.
 - **Unique Probe Identity per Tier**: Each probe is identified by its name within a health tier; duplicate insertions of the same probe name are rejected cleanly rather than creating redundant checks.
 - **Isolated Execution Runtime**: HaMS manages its own background execution thread and asynchronous runtime so host applications do not need to supply or manage an async runtime.
-- **Single Active Lifecycle per Instance**: Starting an already-running instance is rejected explicitly; stopping an already-stopped instance reports a clear non-running state rather than hanging or corrupting state.
-- **Fail-Fast Startup Gates**: If any preflight check or startup task exhausts its retries without succeeding, startup fails visibly rather than silently advertising a broken service as healthy.
+- **Three-State Lifecycle Integrity (`Stopped` → `Running` → `Draining` → `Stopped`)**: Starting an already-active instance is rejected explicitly; stopping an already-stopped instance reports a clear non-running state; stopping a draining instance succeeds cleanly rather than failing with a not-running error.
+- **Synchronous Fail-Fast Startup**: If any preflight check fails, any startup task exhausts its retries, or the operational port cannot be bound, startup returns an error synchronously and leaves zero leaked background threads or partial listeners.
+- **Idempotent Drain & At-Most-Once Shutdown Notification**: Receiving multiple shutdown signals, repeated HTTP shutdown requests, or both a pre-stop request and a termination signal transitions into draining idempotently and invokes the host shutdown callback at most once per lifecycle.
 
 ### Edge, Failure & Degraded States
 | Scenario | Expected Consumer / Operator Experience |
 | :--- | :--- |
-| **No Probes Registered** | Health tiers with zero registered probes evaluate as healthy so minimal services work out of the box. |
+| **No Probes Registered** | Health tiers with zero registered probes evaluate as healthy (unless readiness is overridden by draining) so minimal services work out of the box. |
 | **No Metrics Callback Registered** | Metrics endpoint responds gracefully with a clear message indicating no metrics provider is registered rather than crashing. |
 | **Single Probe Fails or Times Out** | Aggregate health endpoint returns Service Unavailable (`503`); verbose endpoint identifies the exact failing probe while still evaluating remaining probes. |
-| **Startup Task Fails Transiently** | Task retries according to its configured retry count, sleep interval, and per-attempt timeout; if all attempts fail, startup aborts with an error. |
+| **Operational Port Already In Use or Unbindable** | Startup fails synchronously with an actionable bind error and leaves the instance cleanly stopped for retry or exit. |
+| **Ephemeral Port (`0`) Configured** | Startup binds an OS-assigned port and exposes the bound port immediately upon start returning so callers and tests need no port-guessing heuristics. |
+| **Startup Task Fails Transiently** | Task retries according to its configured retry count, sleep interval, and per-attempt timeout; if all attempts fail, startup aborts synchronously with an error. |
+| **Kubernetes `preStop` Followed by `SIGTERM`** | First trigger enters draining (readiness returns `503`, liveness remains `200`) and invokes the host shutdown callback once; the second trigger is a safe no-op; the host's subsequent stop call tears down the server cleanly. |
+| **Direct Host Stop Without Prior Drain** | Immediately marks draining, invokes the host shutdown callback once (if registered), stops the operational listener, executes shutdown tasks and final checks, and returns cleanly. |
 | **Shutdown Task or Final Check Fails** | Failure is logged prominently, but shutdown proceeds deterministically without deadlocking pod termination. |
 | **Double Start or Double Stop** | Returns an explicit conflict or not-running error without corrupting the running server or leaking threads. |
 | **Invalid Network Address or Config** | Fails immediately at instance creation with an actionable diagnostic error. |
@@ -119,7 +133,8 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **Concurrent Probe Scrape Stability** | 100% success across 50+ concurrent callers issuing repeated liveness/readiness scrapes with zero panics or deadlocks | Automated HTTP integration tests |
 | **Core Probe Overhead** | Sub-millisecond evaluation for in-memory probes (Manual, Kick) | Microbenchmark suite |
-| **Lifecycle Start/Stop Repeatability** | Clean repeated start/stop cycles with zero leaked threads or dangling listeners | Lifecycle unit & integration tests |
+| **Lifecycle Start/Stop & Drain Repeatability** | Clean repeated start/drain/stop cycles with zero leaked threads, zero duplicate shutdown callbacks, and immediate readiness failover (`503`) on drain | Lifecycle unit & HTTP integration tests |
+| **Startup Error Latency** | Bind and startup-gate failures reported synchronously before start returns | Automated startup-failure integration tests |
 | **Test Coverage** | >= 80% coverage across core lifecycle, webservice, and probe logic | Automated coverage reporting |
 
 ---
@@ -137,13 +152,15 @@ sequenceDiagram
 
 - **Risks & Mitigations**:
   - *Slow or blocking network probes delaying health scrapes*: Mitigated by evaluating probes concurrently on dedicated blocking/async worker pools with per-probe timeouts.
-  - *Port binding conflicts during rapid restarts or tests*: Mitigated by explicit bind address configuration and deterministic thread join on stop.
+  - *Port binding conflicts during rapid restarts or tests*: Mitigated by synchronous bind verification, ephemeral port introspection, and deterministic thread join on stop.
+  - *Host forgets to call stop after receiving shutdown notification*: Mitigated by documenting clear host stop ownership and ensuring instance cleanup always cancels and tears down the background runtime safely.
 - **Key Trade-offs**:
   - *In-process library vs. out-of-process sidecar*: Embedding in-process enables zero-overhead in-memory probes (Manual, Kick, Custom), direct shutdown callbacks, and unified logging without extra container overhead, at the cost of requiring a clean C-ABI boundary for polyglot languages.
+  - *Keeping the operational listener alive during drain vs. immediate teardown on signal*: Keeping the listener alive while flipping readiness to `503` matches Kubernetes traffic-draining expectations (preventing premature kubelet restart loops) while relying on the host application to call stop once business traffic finishes draining.
 - **Open Questions**:
   - [ ] Should the HTTP operational route prefix become configurable so deployments expecting custom health paths can adopt HaMS without path translation?
   - [ ] Should the HTTP probe support configurable HTTP request methods and per-probe timeouts across all consumers?
-  - [ ] Should startup and preflight failures surface synchronously to the caller initiating startup versus asynchronously?
+  - [x] Should startup and preflight failures surface synchronously to the caller initiating startup versus asynchronously? *(Resolved: startup, preflight, and socket-bind failures surface synchronously to the caller initiating startup.)*
 
 ---
 

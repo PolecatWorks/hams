@@ -163,16 +163,18 @@ pub unsafe extern "C" fn hams_new(
 
 /// # Safety
 ///
-/// Free the HaMS. The object must be created wtih the hams_init function
+/// Free the HaMS. The object must be created with `hams_new`
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_free(ptr: *mut Hams) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
 
-    let hams = AssertUnwindSafe(unsafe { Box::from_raw(ptr) });
+    let mut hams = AssertUnwindSafe(unsafe { Box::from_raw(ptr) });
 
     catch_panic!(
-        let name = &hams.as_ref().name;
-
+        let name = hams.name.clone();
+        if hams.bound_port().is_some() {
+            let _ = hams.stop();
+        }
         info!("Releasing hams: {}", name);
         drop(hams);
         Ok(1)
@@ -303,22 +305,69 @@ pub unsafe extern "C" fn hams_deregister_shutdown(ptr: *mut Hams) -> i32 {
 
 /// # Safety
 ///
-/// Start the HaMS service. This requires a valid hams object constructed from hams_init
+/// Start the HaMS service synchronously (preflights, startup tasks, and TCP bind complete before returning).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_start(ptr: *mut Hams) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
     info!("start my ham {}", hams.name);
-    catch_panic!(
-        AssertUnwindSafe(hams).start().expect("Start HaMS");
-        Ok(1)
-    )
+    catch_panic!(match AssertUnwindSafe(hams).start() {
+        Ok(()) => Ok(FFIEnum::Success as i32),
+        Err(HamsError::AlreadyRunning) => {
+            ffi_helpers::update_last_error(HamsError::AlreadyRunning);
+            Ok(FFIEnum::AlreadyRunning as i32)
+        }
+        Err(e) => Err(e.into()),
+    })
 }
 
 /// # Safety
 ///
-/// Stop the HaMS service. This requires a valid hams object constructed from hams_init
+/// Transition a running HaMS instance into `Draining` (readiness returns 503, liveness remains active,
+/// host shutdown callback fires at most once). Returns `1` on success or `-4` (`NotRunning`) if stopped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_drain(ptr: *mut Hams) -> i32 {
+    ffi_helpers::null_pointer_check!(ptr);
+
+    let hams = AssertUnwindSafe(unsafe { &*ptr });
+    info!("Drain HaMS {}", hams.name);
+    catch_panic!(match AssertUnwindSafe(hams).drain() {
+        Ok(()) => Ok(FFIEnum::Success as i32),
+        Err(HamsError::NotRunning) => {
+            ffi_helpers::update_last_error(HamsError::NotRunning);
+            Ok(FFIEnum::NotRunning as i32)
+        }
+        Err(e) => Err(e.into()),
+    })
+}
+
+/// # Safety
+///
+/// Return `1` if HaMS is currently draining, `0` if not draining, or `-1` on null pointer / error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_is_draining(ptr: *mut Hams) -> i32 {
+    ffi_helpers::null_pointer_check!(ptr, -1);
+
+    let hams = AssertUnwindSafe(unsafe { &*ptr });
+    catch_panic!(Ok(if hams.is_draining() { 1 } else { 0 }))
+}
+
+/// # Safety
+///
+/// Return the bound TCP port (`1..=65535`) while running or draining, `0` when stopped/unbound,
+/// or `-1` on null pointer / error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_bound_port(ptr: *mut Hams) -> i32 {
+    ffi_helpers::null_pointer_check!(ptr, -1);
+
+    let hams = AssertUnwindSafe(unsafe { &*ptr });
+    catch_panic!(Ok(hams.bound_port().map_or(0, i32::from)))
+}
+
+/// # Safety
+///
+/// Stop the HaMS service cleanly from either `Running` or `Draining`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_stop(ptr: *mut Hams) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
@@ -1161,12 +1210,12 @@ mod tests {
         assert_ne!(my_hams2, ptr::null_mut());
 
         let retval = unsafe { hams_start(my_hams) };
-        assert_ne!(retval, 1);
+        assert_eq!(retval, FFIEnum::AlreadyRunning as i32);
 
         assert!(ffi_error_to_result().is_err(), "Error should be returned");
         assert_eq!(
             ffi_error_to_result().err().unwrap().to_string(),
-            "FFI Error: Panic: Start HaMS: AlreadyRunning"
+            "FFI Error: Service is already running and cannot be started again"
         );
         let retval = unsafe { hams_free(my_hams2) };
         assert_eq!(retval, 1);

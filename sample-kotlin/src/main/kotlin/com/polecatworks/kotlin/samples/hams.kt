@@ -123,6 +123,9 @@ interface CHams : Library {
     fun hams_new(name: String, version: String, address: String, logging: Boolean): Pointer?
     fun hams_free(ptr: Pointer?): Int
     fun hams_start(ptr: Pointer?): Int
+    fun hams_drain(ptr: Pointer?): Int
+    fun hams_is_draining(ptr: Pointer?): Int
+    fun hams_bound_port(ptr: Pointer?): Int
     fun hams_stop(ptr: Pointer?): Int
 
     fun hams_register_prometheus(

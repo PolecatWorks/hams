@@ -170,8 +170,6 @@ static int http_get_with_retry(uint16_t port, const char *path, int *out_status,
 }
 
 int main(void) {
-    const uint16_t port = 18088;
-
     printf("sizeof(ExternCRecord) = %zu\n", sizeof(ExternCRecord));
     printf("sizeof(ExternCRecord*) = %zu\n", sizeof(ExternCRecord *));
     printf("sizeof(RustStr) = %zu\n", sizeof(RustStr));
@@ -224,9 +222,14 @@ int main(void) {
         return 2;
     }
 
-    struct Hams *hams = hams_new("sample-c", "0.1.0", "127.0.0.1:18088", true);
+    struct Hams *hams = hams_new("sample-c", "0.1.0", "127.0.0.1:0", true);
     if (hams == NULL) {
         print_last_error("hams_new failed");
+        return 2;
+    }
+    if (hams_bound_port(hams) != 0 || hams_is_draining(hams) != 0) {
+        fprintf(stderr, "expected stopped HaMS to have bound_port=0 and is_draining=0\n");
+        hams_free(hams);
         return 2;
     }
 
@@ -324,6 +327,14 @@ int main(void) {
     }
     started = true;
 
+    int bound_port = hams_bound_port(hams);
+    if (bound_port <= 0 || bound_port > 65535) {
+        fprintf(stderr, "hams_bound_port expected valid port, got %d\n", bound_port);
+        rc = 7;
+        goto cleanup;
+    }
+    uint16_t port = (uint16_t)bound_port;
+
     char resp[4096];
     int status = 0;
 
@@ -390,10 +401,36 @@ int main(void) {
         goto cleanup;
     }
 
+    // Kubernetes preStop (/hams/shutdown) enters Draining: /hams/ready -> 503, /hams/alive -> 200.
+    if (http_get_with_retry(port, "/hams/shutdown", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/shutdown expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    if (hams_is_draining(hams) != 1) {
+        fprintf(stderr, "expected hams_is_draining == 1 after /hams/shutdown\n");
+        rc = 8;
+        goto cleanup;
+    }
+    if (http_get_with_retry(port, "/hams/ready", &status, resp, sizeof(resp)) != 0 || status != 503) {
+        fprintf(stderr, "GET /hams/ready while draining expected 503, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/alive while draining expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
 cleanup:
     if (started && hams_stop(hams) != 1) {
         print_last_error("hams_stop failed");
         rc = rc == 0 ? 9 : rc;
+    }
+    if (rc == 0 && (hams_bound_port(hams) != 0 || hams_is_draining(hams) != 0)) {
+        fprintf(stderr, "expected bound_port=0 and is_draining=0 after hams_stop\n");
+        rc = 9;
     }
     if (prometheus_registered && hams_deregister_prometheus(hams) != 1) {
         print_last_error("hams_deregister_prometheus failed");

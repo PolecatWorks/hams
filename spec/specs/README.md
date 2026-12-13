@@ -22,3 +22,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 *   [03. Safe Closure-Based Prometheus Metrics & Cross-Boundary FFI Last-Error Forwarding](./03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md) - `complete`
 *   [04. Helm Probe Path Alignment, Self-Contained `hams.h`, & Polyglot Sample C-API Parity](./04-helm-probe-paths-and-polyglot-samples-spec.md) - `complete`
 *   [05. Polyglot Sample Modernization & Automated CI Integration Tests (C, TypeScript, Kotlin)](./05-polyglot-sample-modernization-and-ci-tests-spec.md) - `complete`
+*   [06. Graceful Traffic-Drain State, At-Most-Once Shutdown, & Synchronous Startup Bind Verification](./06-graceful-drain-and-synchronous-bind-spec.md) - `complete`
