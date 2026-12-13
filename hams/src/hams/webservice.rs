@@ -244,6 +244,9 @@ mod handlers {
                 .push(HealthProbeResult {
                     name: "draining".to_string(),
                     valid: false,
+                    duration_ms: 0.0,
+                    error: Some("service is draining".to_string()),
+                    cached: None,
                 });
         }
         let valid = health_check.valid;
@@ -290,22 +293,26 @@ mod handlers {
 
     /// Handler for metrics endpoint
     pub async fn metrics(hams: Hams) -> Result<impl warp::Reply, Rejection> {
-        let x = hams
-            .prometheus_cb
-            .lock()
-            .map_err(|_e| HamsError::PoisonError)?;
+        let host_metrics = {
+            let guard = hams
+                .prometheus_cb
+                .lock()
+                .map_err(|_e| HamsError::PoisonError)?;
 
-        let metrics = match *x {
-            Some(ref cb) => {
-                info!("Metrics are here");
-                // Calling the closure directly now
-                (cb.0)()
-            }
-            None => {
-                info!("Metrics are NOT here");
-                "No metrics registered".to_string()
+            match *guard {
+                Some(ref cb) => {
+                    info!("Metrics are here");
+                    let text = (cb.0)();
+                    if text.is_empty() { None } else { Some(text) }
+                }
+                None => {
+                    info!("Metrics are NOT here");
+                    None
+                }
             }
         };
+
+        let metrics = hams.merge_metrics(host_metrics.as_deref());
 
         Response::builder()
             .header("Content-Type", "text/plain; version=0.0.4")
@@ -324,8 +331,7 @@ mod handlers {
         use super::*;
         use warp::http::StatusCode;
 
-        /// Test metrics
-        /// This test will fail as the metrics handler works with empty reply when nothing is registered
+        /// Test metrics returns valid built-in Prometheus output even with no host callback registered
         #[tokio::test]
         #[cfg_attr(miri, ignore)]
         async fn test_metrics() {
@@ -339,6 +345,9 @@ mod handlers {
                 .await;
 
             assert_eq!(reply.status(), StatusCode::OK);
+            let body = std::str::from_utf8(reply.body()).unwrap();
+            assert!(body.contains("hams_draining 0"));
+            assert!(!body.contains("No metrics registered"));
         }
 
         #[tokio::test]

@@ -145,8 +145,26 @@ interface CHams : Library {
     fun hams_deregister_prometheus(ptr: Pointer?): Int
 
     fun hams_alive_insert(ptr: Pointer?, probe: Pointer?): Int
+    fun hams_alive_insert_with_options(
+        ptr: Pointer?,
+        probe: Pointer?,
+        timeoutMs: Long,
+        cacheTtlMs: Long,
+    ): Int
     fun hams_ready_insert(ptr: Pointer?, probe: Pointer?): Int
+    fun hams_ready_insert_with_options(
+        ptr: Pointer?,
+        probe: Pointer?,
+        timeoutMs: Long,
+        cacheTtlMs: Long,
+    ): Int
     fun hams_startup_insert(ptr: Pointer?, probe: Pointer?): Int
+    fun hams_startup_insert_with_options(
+        ptr: Pointer?,
+        probe: Pointer?,
+        timeoutMs: Long,
+        cacheTtlMs: Long,
+    ): Int
 
     fun probe_manual_new(name: String, check: Boolean): Pointer?
     fun probe_manual_free(ptr: Pointer?): Int

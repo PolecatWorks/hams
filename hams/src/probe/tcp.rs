@@ -63,7 +63,16 @@ impl AsyncHealthProbe for TcpProbe {
     async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
         match tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(&self.addr)).await {
             Ok(Ok(_stream)) => Ok(true),
-            Ok(Err(_)) | Err(_) => Ok(false),
+            Ok(Err(e)) => Err(HamsError::Message(format!(
+                "TCP probe '{}' failed connecting to '{}': {e}",
+                self.name, self.addr
+            ))),
+            Err(_) => Err(HamsError::Message(format!(
+                "TCP probe '{}' timed out connecting to '{}' after {}ms",
+                self.name,
+                self.addr,
+                self.timeout.as_millis()
+            ))),
         }
     }
 }
@@ -148,6 +157,14 @@ mod tests {
         assert!(probe.check(SystemTime::now()).await.unwrap());
 
         drop(listener);
-        assert!(!probe.check(SystemTime::now()).await.unwrap());
+        let err = probe
+            .check(SystemTime::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("TCP probe 'live_tcp' failed connecting"),
+            "unexpected tcp error: {err}"
+        );
     }
 }

@@ -84,8 +84,17 @@ const raw = {
     hams_bound_port: lib.func('int32_t hams_bound_port(void *)'),
     hams_stop: lib.func('int32_t hams_stop(void *)'),
     hams_alive_insert: lib.func('int32_t hams_alive_insert(void *, void *)'),
+    hams_alive_insert_with_options: lib.func(
+        'int32_t hams_alive_insert_with_options(void *, void *, uint64_t, uint64_t)',
+    ),
     hams_ready_insert: lib.func('int32_t hams_ready_insert(void *, void *)'),
+    hams_ready_insert_with_options: lib.func(
+        'int32_t hams_ready_insert_with_options(void *, void *, uint64_t, uint64_t)',
+    ),
     hams_startup_insert: lib.func('int32_t hams_startup_insert(void *, void *)'),
+    hams_startup_insert_with_options: lib.func(
+        'int32_t hams_startup_insert_with_options(void *, void *, uint64_t, uint64_t)',
+    ),
     probe_manual_new: lib.func('void * probe_manual_new(const char *, bool)'),
     probe_manual_free: lib.func('int32_t probe_manual_free(void *)'),
     probe_manual_boxed: lib.func('void * probe_manual_boxed(void *)'),
@@ -365,15 +374,33 @@ export class Hams {
         }
     }
 
+    insertAliveWithOptions(boxedProbe: unknown, timeoutMs = 0, cacheTtlMs = 0): void {
+        if (raw.hams_alive_insert_with_options(this.ptr, boxedProbe, timeoutMs, cacheTtlMs) !== 1) {
+            throw new Error(`hams_alive_insert_with_options failed: ${readLastError()}`);
+        }
+    }
+
     insertReady(boxedProbe: unknown): void {
         if (raw.hams_ready_insert(this.ptr, boxedProbe) !== 1) {
             throw new Error(`hams_ready_insert failed: ${readLastError()}`);
         }
     }
 
+    insertReadyWithOptions(boxedProbe: unknown, timeoutMs = 0, cacheTtlMs = 0): void {
+        if (raw.hams_ready_insert_with_options(this.ptr, boxedProbe, timeoutMs, cacheTtlMs) !== 1) {
+            throw new Error(`hams_ready_insert_with_options failed: ${readLastError()}`);
+        }
+    }
+
     insertStartup(boxedProbe: unknown): void {
         if (raw.hams_startup_insert(this.ptr, boxedProbe) !== 1) {
             throw new Error(`hams_startup_insert failed: ${readLastError()}`);
+        }
+    }
+
+    insertStartupWithOptions(boxedProbe: unknown, timeoutMs = 0, cacheTtlMs = 0): void {
+        if (raw.hams_startup_insert_with_options(this.ptr, boxedProbe, timeoutMs, cacheTtlMs) !== 1) {
+            throw new Error(`hams_startup_insert_with_options failed: ${readLastError()}`);
         }
     }
 

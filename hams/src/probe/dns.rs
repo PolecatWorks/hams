@@ -40,9 +40,19 @@ impl AsyncHealthProbe for DnsProbe {
 
     async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
         let addr_str = format!("{}:80", self.host);
-        match tokio::net::lookup_host(addr_str).await {
-            Ok(mut iter) => Ok(iter.next().is_some()),
-            Err(_) => Ok(false),
+        let mut iter = tokio::net::lookup_host(addr_str).await.map_err(|e| {
+            HamsError::Message(format!(
+                "DNS probe '{}' failed resolving '{}': {e}",
+                self.name, self.host
+            ))
+        })?;
+        if iter.next().is_some() {
+            Ok(true)
+        } else {
+            Err(HamsError::Message(format!(
+                "DNS probe '{}' returned no addresses for '{}'",
+                self.name, self.host
+            )))
         }
     }
 }
@@ -106,5 +116,19 @@ mod tests {
         let probe = DnsProbe::new("dns_local", "localhost").unwrap();
         assert_eq!(probe.name(), "dns_local");
         assert!(probe.check(SystemTime::now()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_dns_probe_invalid_host_returns_error() {
+        let probe = DnsProbe::new("dns_bad", "nonexistent.invalid").unwrap();
+        let err = probe
+            .check(SystemTime::now())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("DNS probe 'dns_bad'"),
+            "unexpected dns error: {err}"
+        );
     }
 }

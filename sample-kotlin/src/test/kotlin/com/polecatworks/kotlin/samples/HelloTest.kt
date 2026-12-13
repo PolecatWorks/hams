@@ -97,7 +97,15 @@ class HelloTest {
             assertEquals(1, hamsLib.probe_manual_check(manual))
 
             assertEquals(1, hamsLib.hams_alive_insert(hams, hamsLib.probe_manual_boxed(manual)))
-            assertEquals(1, hamsLib.hams_ready_insert(hams, hamsLib.probe_manual_boxed(manual)))
+            assertEquals(
+                1,
+                hamsLib.hams_ready_insert_with_options(
+                    hams,
+                    hamsLib.probe_manual_boxed(manual),
+                    2_000L,
+                    0L,
+                ),
+            )
             assertEquals(1, hamsLib.hams_startup_insert(hams, hamsLib.probe_manual_boxed(manual)))
             assertEquals(1, hamsLib.hams_alive_insert(hams, hamsLib.probe_kick_boxed(kick)))
             assertEquals(1, hamsLib.probe_kick_kick(kick))
@@ -120,14 +128,29 @@ class HelloTest {
 
             val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
 
-            // /hams/alive, /hams/ready, /hams/startup -> 200 immediately (no retry loop needed)
+            // /hams/alive, /hams/alive_verbose, /hams/ready, /hams/startup -> 200 immediately (no retry loop needed)
             assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
+            val aliveVerbose = httpGet(http, "$baseUrl/hams/alive_verbose")
+            assertEquals(200, aliveVerbose.statusCode())
+            assertTrue(
+                aliveVerbose.body().contains("\"duration_ms\":") &&
+                    aliveVerbose.body().contains("kotlin_custom"),
+                "expected duration_ms and kotlin_custom in alive_verbose: ${aliveVerbose.body()}",
+            )
             assertEquals(200, httpGet(http, "$baseUrl/hams/ready").statusCode())
             assertEquals(200, httpGet(http, "$baseUrl/hams/startup").statusCode())
 
-            // /hams/metrics invokes JVM Prometheus callback and frees native allocation
+            // /hams/metrics merges built-in HaMS Prometheus series with JVM Prometheus callback
             val metricsResp = httpGet(http, "$baseUrl/hams/metrics")
             assertEquals(200, metricsResp.statusCode())
+            assertTrue(
+                metricsResp.body().contains("hams_draining 0"),
+                "expected hams_draining 0 in metrics, got: ${metricsResp.body()}",
+            )
+            assertTrue(
+                metricsResp.body().contains("hams_probe_status{tier=\"alive\",probe=\"kotlin_custom\"} 1"),
+                "expected hams_probe_status for kotlin_custom, got: ${metricsResp.body()}",
+            )
             assertTrue(
                 metricsResp.body().contains("sample_kotlin_up 1"),
                 "expected custom metric in body, got: ${metricsResp.body()}",

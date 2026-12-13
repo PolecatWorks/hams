@@ -81,10 +81,28 @@ unsafe extern "C" {
     pub fn hams_deregister_shutdown(hams: *mut Hams) -> i32;
 
     pub fn hams_alive_insert(hams: *mut Hams, probe: *mut BProbe) -> i32;
+    pub fn hams_alive_insert_with_options(
+        hams: *mut Hams,
+        probe: *mut BProbe,
+        timeout_ms: u64,
+        cache_ttl_ms: u64,
+    ) -> i32;
     pub fn hams_alive_remove(hams: *mut Hams, probe: *mut BProbe) -> i32;
     pub fn hams_ready_insert(hams: *mut Hams, probe: *mut BProbe) -> i32;
+    pub fn hams_ready_insert_with_options(
+        hams: *mut Hams,
+        probe: *mut BProbe,
+        timeout_ms: u64,
+        cache_ttl_ms: u64,
+    ) -> i32;
     pub fn hams_ready_remove(hams: *mut Hams, probe: *mut BProbe) -> i32;
     pub fn hams_startup_insert(hams: *mut Hams, probe: *mut BProbe) -> i32;
+    pub fn hams_startup_insert_with_options(
+        hams: *mut Hams,
+        probe: *mut BProbe,
+        timeout_ms: u64,
+        cache_ttl_ms: u64,
+    ) -> i32;
     pub fn hams_startup_remove(hams: *mut Hams, probe: *mut BProbe) -> i32;
     pub fn hams_startup_task_insert(
         hams: *mut Hams,
