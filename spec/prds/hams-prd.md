@@ -83,14 +83,27 @@ sequenceDiagram
 ### Key Capabilities
 - **Dedicated Operational Listener with Synchronous Bind Verification**: Runs an embedded, lightweight HTTP server on its own configurable network address (including ephemeral port zero for dynamic allocation), decoupled from the host application's primary business-logic port. Starting HaMS completes preflight checks, startup tasks, and socket binding synchronously before returning control so startup failures fail fast and the actual bound port is immediately queryable.
 - **Three-Tier Kubernetes Probe Registry**: Supports independent probe collections for **Liveness** (is the process healthy?), **Readiness** (can the pod accept traffic?), and **Startup** (has initialization completed?), with dynamic probe registration and removal at runtime.
+
+#### Non-Blocking Probe Registry & Concurrent Evaluation
+
+```mermaid
+flowchart LR
+    Scrape["Concurrent Health Scrapes"] -->|"Brief Read Lock\n(Snapshot Probe Handles)"| Registry["Tier Probe Registry"]
+    Registry -->|"Release Lock Before Awaiting"| Eval["Parallel Probe Evaluation"]
+
+    Eval -->|"Inline Evaluation"| Mem["In-Memory Probes\n(Manual & Watchdog/Kick)"]
+    Eval -->|"Native Async I/O"| Net["Network Probes\n(HTTP Shared Pool, DNS, TCP)"]
+    Eval -->|"Isolated Worker Pool"| Custom["Custom Host Callbacks\n(Optional Cleanup on Final Drop)"]
+```
+
 - **Summary & Diagnostic Verbose Health Reporting**: Provides fast pass/fail aggregate health endpoints for orchestrators alongside verbose endpoints that enumerate every registered probe's name and individual pass/fail status (including an explicit draining indicator when shutting down) for rapid incident triage.
 - **Built-In & Extensible Probe Types**:
   - **Manual Probe**: Explicitly enabled, disabled, or toggled by host code (e.g., marking readiness only after caches or database pools initialize).
   - **Watchdog (Kick) Probe**: Dead-man's-handle timer that transitions to unhealthy if the host application fails to refresh ("kick") it within a configured margin.
-  - **HTTP Dependency Probe**: Verifies reachability and expected status codes of an upstream HTTP endpoint.
-  - **DNS Resolution Probe**: Verifies that a target hostname resolves cleanly.
-  - **TCP Socket Probe**: Verifies TCP connectivity to a target host and port within a timeout.
-  - **Custom Host Probes**: Allows host applications to supply domain-specific health logic that integrates seamlessly alongside built-in probes.
+  - **HTTP Dependency Probe**: Verifies reachability and expected status codes of an upstream HTTP endpoint using non-blocking async execution and a shared connection-pooling client.
+  - **DNS Resolution Probe**: Verifies via non-blocking async resolution that a target hostname resolves cleanly.
+  - **TCP Socket Probe**: Verifies non-blocking async TCP connectivity to a target host and port within a timeout.
+  - **Custom Host Probes**: Provides first-class polyglot support for host-supplied check and optional cleanup callbacks isolated on blocking workers so domain-specific health logic integrates seamlessly alongside built-in probes without stalling HTTP serving.
 - **Lifecycle Event Hooks, Graceful Drain & Parallel Tasks**:
   - **Preflight & Startup Tasks**: Executes prerequisite checks and parallel retryable startup tasks (each with configurable retry count, backoff delay, and per-attempt timeout) before opening the operational server.
   - **Graceful Traffic-Drain Mode**: Upon receiving a Unix termination signal (terminate, interrupt, quit, hangup), an HTTP shutdown request (such as a Kubernetes pre-stop hook), or a programmatic drain call, HaMS enters a draining state where readiness immediately reports unhealthy (`503`) while liveness, metrics, and version endpoints remain available so Kubernetes can remove the pod from load balancers without killing in-flight work.
@@ -105,6 +118,8 @@ sequenceDiagram
 ### Behavioral Invariants
 - **All-or-Nothing Aggregate Health**: A health tier (alive, ready, or startup) reports healthy if and only if *every* probe registered in that tier succeeds concurrently—and for readiness, only when the instance is **not** in the draining state.
 - **Unique Probe Identity per Tier**: Each probe is identified by its name within a health tier; duplicate insertions of the same probe name are rejected cleanly rather than creating redundant checks.
+- **Non-Blocking Concurrent Probe Evaluation**: Concurrent health scrapes evaluate all registered probes in parallel without holding a registry lock across network or callback I/O and without blocking dynamic probe registration or removal.
+- **Lean Configuration Surface**: Instance configuration exposes only active operational fields (service identity and operational listen address), avoiding inert flags.
 - **Isolated Execution Runtime**: HaMS manages its own background execution thread and asynchronous runtime so host applications do not need to supply or manage an async runtime.
 - **Three-State Lifecycle Integrity (`Stopped` → `Running` → `Draining` → `Stopped`)**: Starting an already-active instance is rejected explicitly; stopping an already-stopped instance reports a clear non-running state; stopping a draining instance succeeds cleanly rather than failing with a not-running error.
 - **Synchronous Fail-Fast Startup**: If any preflight check fails, any startup task exhausts its retries, or the operational port cannot be bound, startup returns an error synchronously and leaves zero leaked background threads or partial listeners.
