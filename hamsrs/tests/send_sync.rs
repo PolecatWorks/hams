@@ -1,5 +1,9 @@
 use hamsrs::ProbeManual;
-use hamsrs::probes::ProbeKick;
+use hamsrs::probes::{ProbeCustom, ProbeKick};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 
@@ -7,7 +11,6 @@ use std::time::Duration;
 fn test_manual_probe_send_sync() {
     let probe = ProbeManual::new("test_manual_send_sync", true).unwrap();
 
-    // Check if we can move it to another thread
     let probe_clone = probe.clone();
     let handle = thread::spawn(move || {
         probe_clone.toggle().unwrap();
@@ -15,7 +18,6 @@ fn test_manual_probe_send_sync() {
 
     handle.join().unwrap();
 
-    // Check if toggle worked (it should be false now)
     assert_eq!(probe.check().unwrap(), false);
 }
 
@@ -23,14 +25,27 @@ fn test_manual_probe_send_sync() {
 fn test_kick_probe_send_sync() {
     let probe = ProbeKick::new("test_kick_send_sync", Duration::from_secs(1)).unwrap();
 
-    // Check if we can move it to another thread
     let probe_clone = probe.clone();
     let handle = thread::spawn(move || {
         probe_clone.kick().unwrap();
     });
 
     handle.join().unwrap();
+}
 
-    // Check if it is still healthy
-    // assert_eq!(probe.check().unwrap(), true);
+#[test]
+fn test_custom_probe_send_sync() {
+    let healthy = Arc::new(AtomicBool::new(true));
+    let healthy_clone = healthy.clone();
+    let probe = ProbeCustom::new("test_custom_send_sync", move || {
+        healthy_clone.load(Ordering::SeqCst)
+    })
+    .unwrap();
+
+    let handle = thread::spawn(move || {
+        let _keep = probe;
+        healthy.store(false, Ordering::SeqCst);
+    });
+
+    handle.join().unwrap();
 }

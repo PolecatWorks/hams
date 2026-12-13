@@ -11,7 +11,7 @@ fun main() {
     MyJava().howdy(hamsLib)
     println("Kotlin JNA libhams version: ${hamsLib.readVersion()}")
 
-    val hams = hamsLib.hams_new("sample-kotlin", "0.1.0", "127.0.0.1:18090", true)
+    val hams = hamsLib.hams_new("sample-kotlin", "0.1.0", "127.0.0.1:18090")
         ?: error("hams_new failed: ${hamsLib.readLastError()}")
 
     val manual = hamsLib.probe_manual_new("kotlin_manual", false)

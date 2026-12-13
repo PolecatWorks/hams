@@ -4,15 +4,11 @@
 
 pub mod error;
 pub mod hams;
-mod preflight;
 /// This module provides the health probes
 pub mod probe;
 mod tokio_tools;
 
-use crate::probe::ffitraits::HealthProbe;
-
-/// Health checks
-use crate::probe::{AsyncHealthProbe, FFIProbe};
+use crate::probe::BoxedHealthProbe;
 
 use self::hams::Hams;
 use error::{FFIEnum, HamsError};
@@ -21,15 +17,12 @@ use ffi_log2::{LogParam, logger_init};
 use hams::config::{HamsConfig, TaskConfig};
 use libc::c_void;
 use log::{error, info};
-use probe::ffitraits::BoxedHealthProbe;
 use probe::kick::Kick;
 use probe::manual::Manual;
 
 use std::ffi::{CStr, CString};
 use std::panic::AssertUnwindSafe;
 use std::process;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Name of the Crate
 const NAME: &str = env!("CARGO_PKG_NAME");
@@ -124,13 +117,12 @@ pub extern "C" fn hams_logger_init(param: LogParam) -> i32 {
 
 /// # Safety
 ///
-/// Initialise the hams object giving it a name on construction
+/// Initialise the hams object giving it a name, version, and listen address on construction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_new(
     name: *const libc::c_char,
     version: *const libc::c_char,
     address: *const libc::c_char,
-    logging: bool,
 ) -> *mut Hams {
     ffi_helpers::null_pointer_check!(name);
     ffi_helpers::null_pointer_check!(version);
@@ -149,12 +141,11 @@ pub unsafe extern "C" fn hams_new(
             .to_str()
             .map_err(HamsError::from)?;
 
-        let config = HamsConfig{
+        let config = HamsConfig {
             name: name_str.to_string(),
             version: version_str.to_string(),
             address: address_str.parse()?,
-            logging,
-         };
+        };
 
         info!("Registering HaMS: {}", name_str);
         Ok(Box::into_raw(Box::new(Hams::new(config))))
@@ -182,23 +173,14 @@ pub unsafe extern "C" fn hams_free(ptr: *mut Hams) -> i32 {
 }
 
 /// # Safety
-/// Register the prometheus callback
-/// This will register the prometheus callback with the HaMS object
-/// ```rust
-/// let x = 3;
-/// assert_eq!(x, 3);
 ///
-/// ```
-/// # Safety
-///
-/// Register the prometheus callback
-/// This will register the prometheus callback with the HaMS object
+/// Register the prometheus callback with the HaMS object.
 /// ```rust
 /// use libc;
-/// use hams::{hams_new,hams_register_prometheus};
+/// use hams::{hams_free, hams_new, hams_register_prometheus};
 ///
 /// // Define the callback function
-/// extern "C" fn prometheus_callback(state: *const libc::c_void) -> *mut libc::c_char {
+/// extern "C" fn prometheus_callback(_state: *const libc::c_void) -> *mut libc::c_char {
 ///       let prometheus = String::from("test");
 ///       let c_str_prometheus = std::ffi::CString::new(prometheus).unwrap();
 ///       c_str_prometheus.into_raw()
@@ -217,7 +199,7 @@ pub unsafe extern "C" fn hams_free(ptr: *mut Hams) -> i32 {
 /// let name = std::ffi::CString::new("MyHaMS").unwrap();
 /// let version = std::ffi::CString::new("0.0.1").unwrap();
 /// let address = std::ffi::CString::new("127.0.0.1:0").unwrap();
-/// let hams = unsafe { hams_new(name.as_ptr(), version.as_ptr(), address.as_ptr(), true) };
+/// let hams = unsafe { hams_new(name.as_ptr(), version.as_ptr(), address.as_ptr()) };
 ///
 /// // Register the prometheus callback
 /// let result = unsafe {
@@ -230,6 +212,7 @@ pub unsafe extern "C" fn hams_free(ptr: *mut Hams) -> i32 {
 /// };
 ///
 /// assert_eq!(result, 1);
+/// assert_eq!(unsafe { hams_free(hams) }, 1);
 /// ```
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_register_prometheus(
@@ -396,28 +379,20 @@ pub unsafe extern "C" fn hams_stop(ptr: *mut Hams) -> i32 {
 }
 
 /// # Safety
-/// Insert a health probe into the alive list of a HaMS object
-/// This will take ownership of the probe and store it
+/// Insert a health probe into the alive list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_alive_insert(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_alive_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
     catch_panic!(
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Adding alive probe: {}", probe.name());
 
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut () ) };
-
-        info!("Adding alive probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
-
-        // Convert a BoxedHealthProbe to a FFIProbe (which is a Box<dyn AsyncHealthProbe>) so we can store it
-        let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-
-        let retval_bool = if AssertUnwindSafe(hams).alive_insert(ffi_probe) {
+        let retval_bool = if AssertUnwindSafe(hams).alive_insert(probe) {
             1
         } else {
             0
@@ -427,55 +402,42 @@ pub unsafe extern "C" fn hams_alive_insert(
 }
 
 /// # Safety
-/// Remove a health probe from the alive list of a HaMS object
+/// Remove a health probe from the alive list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] key wrapper passed in.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_alive_remove(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_alive_remove(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
 
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut () ) };
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Removing alive probe: {}", probe.name());
 
-        info!("Removing alive probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
-
-        let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-        match AssertUnwindSafe(hams).alive_remove(&ffi_probe) {
+        match AssertUnwindSafe(hams).alive_remove(probe.as_ref()) {
             true => Ok(1),
             false => Ok(0),
         }
-        // drop ffi_probe will delete the probe from the heap
-        // AND the alive_remove should have dropped the one from the list
     )
 }
 
 /// # Safety
-/// Insert a health probe into the ready list of a HaMS object
-/// This will NOT take ownership of the probe but will store a copy of it
+/// Insert a health probe into the ready list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_ready_insert(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_ready_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
     catch_panic!(
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Adding ready probe: {}", probe.name());
 
-          // Take ownership of the probe
-          let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut () ) };
-
-          info!("Adding alive probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
-          // Convert a BoxedHealthProbe to a FFIProbe (which is a Box<dyn AsyncHealthProbe>) so we can store it
-          let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-
-        if AssertUnwindSafe(hams).ready_insert(ffi_probe) {
+        if AssertUnwindSafe(hams).ready_insert(probe) {
             Ok(1)
         } else {
             Ok(0)
@@ -484,58 +446,42 @@ pub unsafe extern "C" fn hams_ready_insert(
 }
 
 /// # Safety
-/// Remove a health probe from the ready list of a HaMS object
+/// Remove a health probe from the ready list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] key wrapper passed in.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_ready_remove(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_ready_remove(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
 
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut () ) };
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Removing ready probe: {}", probe.name());
 
-        info!("Removing alive probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
-
-        let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-        match AssertUnwindSafe(hams).ready_remove(&ffi_probe) {
+        match AssertUnwindSafe(hams).ready_remove(probe.as_ref()) {
             true => Ok(1),
             false => Ok(0),
         }
-        // drop ffi_probe will delete the probe from the heap
-        // AND the alive_remove should have dropped the one from the list
     )
 }
 
 /// # Safety
-/// Insert a health probe into the startup list of a HaMS object
-/// This will NOT take ownership of the probe but will store a copy of it
+/// Insert a health probe into the startup list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] pointer and stores it internally.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_startup_insert(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_startup_insert(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut ()) };
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Adding startup probe: {}", probe.name());
 
-        info!(
-            "Adding startup probe: {}",
-            unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy()
-        );
-
-        // Convert a BoxedHealthProbe to a FFIProbe (which is a Box<dyn AsyncHealthProbe>) so we can store it
-        let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-
-        if AssertUnwindSafe(hams).startup_insert(ffi_probe) {
+        if AssertUnwindSafe(hams).startup_insert(probe) {
             Ok(1)
         } else {
             Ok(0)
@@ -544,28 +490,21 @@ pub unsafe extern "C" fn hams_startup_insert(
 }
 
 /// # Safety
-/// Remove a health probe from the startup list of a HaMS object
+/// Remove a health probe from the startup list of a HaMS object.
+/// Takes ownership of the [`BoxedHealthProbe`] key wrapper passed in.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hams_startup_remove(
-    ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
-) -> i32 {
+pub unsafe extern "C" fn hams_startup_remove(ptr: *mut Hams, probe: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
 
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut ()) };
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Removing startup probe: {}", probe.name());
 
-        info!(
-            "Removing startup probe: {}",
-            unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy()
-        );
-
-        let ffi_probe = Box::new(FFIProbe::from(probe)) as Box<dyn AsyncHealthProbe>;
-        match AssertUnwindSafe(hams).startup_remove(&ffi_probe) {
+        match AssertUnwindSafe(hams).startup_remove(probe.as_ref()) {
             true => Ok(1),
             false => Ok(0),
         }
@@ -573,11 +512,11 @@ pub unsafe extern "C" fn hams_startup_remove(
 }
 
 /// # Safety
-/// Insert a task into the startup list
+/// Insert a task into the startup list. Takes ownership of the [`BoxedHealthProbe`] pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_startup_task_insert(
     ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
+    probe: *mut BoxedHealthProbe,
     retries: u32,
     sleep_ms: u64,
     timeout_ms: u64,
@@ -586,18 +525,11 @@ pub unsafe extern "C" fn hams_startup_task_insert(
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
 
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut ()) };
-
-        info!(
-            "Adding startup task: {}",
-            unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy()
-        );
-
-        // Convert a BoxedHealthProbe to a FFIProbe (which is a Box<dyn AsyncHealthProbe>) so we can store it
-        let ffi_probe = Arc::new(FFIProbe::from(probe)) as Arc<dyn AsyncHealthProbe>;
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Adding startup task: {}", probe.name());
 
         let config = TaskConfig {
             retries,
@@ -605,17 +537,17 @@ pub unsafe extern "C" fn hams_startup_task_insert(
             timeout_ms,
         };
 
-        AssertUnwindSafe(hams).startup_task_insert(ffi_probe, config);
+        AssertUnwindSafe(hams).startup_task_insert(probe, config);
         Ok(1)
     )
 }
 
 /// # Safety
-/// Insert a task into the shutdown list
+/// Insert a task into the shutdown list. Takes ownership of the [`BoxedHealthProbe`] pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hams_shutdown_task_insert(
     ptr: *mut Hams,
-    probe: *mut BoxedHealthProbe<'static>,
+    probe: *mut BoxedHealthProbe,
     retries: u32,
     sleep_ms: u64,
     timeout_ms: u64,
@@ -624,17 +556,11 @@ pub unsafe extern "C" fn hams_shutdown_task_insert(
     ffi_helpers::null_pointer_check!(probe);
 
     let hams = AssertUnwindSafe(unsafe { &mut *ptr });
+    let probe = AssertUnwindSafe(probe);
 
     catch_panic!(
-        // Take ownership of the probe
-        let probe = unsafe { BoxedHealthProbe::from_raw(probe as *mut ()) };
-
-        info!(
-            "Adding shutdown task: {}",
-            unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy()
-        );
-
-        let ffi_probe = Arc::new(FFIProbe::from(probe)) as Arc<dyn AsyncHealthProbe>;
+        let probe = unsafe { BoxedHealthProbe::from_raw(*probe) }.into_arc();
+        info!("Adding shutdown task: {}", probe.name());
 
         let config = TaskConfig {
             retries,
@@ -642,34 +568,15 @@ pub unsafe extern "C" fn hams_shutdown_task_insert(
             timeout_ms,
         };
 
-        AssertUnwindSafe(hams).shutdown_task_insert(ffi_probe, config);
+        AssertUnwindSafe(hams).shutdown_task_insert(probe, config);
         Ok(1)
     )
 }
 
+/// Return a manual health probe.
+///
 /// # Safety
-/// Check the alive probe to see if it is still alive
-/// TODO: This will require to store the runtime and block on teh thred while we execute on the async runtime
-// #[no_mangle]
-// pub unsafe extern "C" fn hams_alive_check(ptr: *mut Hams) -> i32 {
-//     ffi_helpers::null_pointer_check!(ptr, -1);
-
-//     let now = Instant::now();
-//     catch_panic!(
-//         let hams = unsafe {&mut *ptr};
-
-//         if hams.alive.check(now).await.valid {
-//             Ok(1)
-//         } else {
-//             Ok(0)
-//         }
-//     )
-// }
-
-/// Return a manual health probe
-///   We must return a ManualHealthProbe so that we can call set/enable etc. Later we box it for poly use
-/// # Safety
-/// Create a manual health probe
+/// Create a manual health probe. `name` must be a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_manual_new(name: *const libc::c_char, check: bool) -> *mut Manual {
     ffi_helpers::null_pointer_check!(name);
@@ -699,55 +606,47 @@ pub unsafe extern "C" fn probe_manual_free(ptr: *mut Manual) -> i32 {
 
     catch_panic!(
         let probe = unsafe { Box::from_raw(ptr) };
-
-        info!("Releasing manual probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
+        info!("Releasing manual probe: {}", probe.name());
         drop(probe);
         Ok(1)
     )
 }
 
-/// Return a boxed health probe from the manual health probe
+/// Return a boxed health probe from the manual health probe.
+///
 /// # Safety
-/// Return a boxed health probe from the manual health probe
+/// `ptr` must be a valid [`Manual`] pointer created by [`probe_manual_new`].
 #[unsafe(no_mangle)]
-// pub unsafe extern "C" fn probe_manual_boxed(ptr: *mut Manual) -> *mut () {
-pub unsafe extern "C" fn probe_manual_boxed(ptr: *mut Manual) -> *mut BoxedHealthProbe<'static> {
+pub unsafe extern "C" fn probe_manual_boxed(ptr: *mut Manual) -> *mut BoxedHealthProbe {
     ffi_helpers::null_pointer_check!(ptr);
 
     catch_panic!(
-        let x = {
-            let probe =  unsafe { (*ptr).clone() };
-            let boxed_probe = BoxedHealthProbe::new(probe);
-
-
-            // Use into_raw to pass ownership to the caller
-            boxed_probe.into_raw() as *mut BoxedHealthProbe<'static>
-        };
-
-        Ok(x)
+        let probe = unsafe { (*ptr).clone() };
+        Ok(BoxedHealthProbe::new(probe).into_raw())
     )
 }
 
 /// Free Health Probe
+///
 /// # Safety
-/// Free the Health Probe. The object must be created with HaMS library
+/// Free the Health Probe. The object must be created with a `probe_*_boxed` helper.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_free(ptr: *mut BoxedHealthProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
 
+    let ptr = AssertUnwindSafe(ptr);
     catch_panic!(
-        let probe = unsafe { BoxedHealthProbe::from_raw(ptr as *mut ()) };
-
-        info!("Releasing probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
+        let probe = unsafe { BoxedHealthProbe::from_raw(*ptr) };
+        info!("Releasing probe: {}", probe.name());
         drop(probe);
         Ok(1)
     )
 }
 
 /// Enable the Manual Health Probe
+///
 /// # Safety
-/// Enable the Manual Health Probe
-/// This will set the check to true
+/// Enable the Manual Health Probe. This will set the check to true.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_manual_enable(ptr: *mut Manual) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
@@ -760,9 +659,9 @@ pub unsafe extern "C" fn probe_manual_enable(ptr: *mut Manual) -> i32 {
 }
 
 /// Disable the Manual Health Probe
+///
 /// # Safety
-/// Disable the Manual Health Probe
-/// This will set the check to false
+/// Disable the Manual Health Probe. This will set the check to false.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_manual_disable(ptr: *mut Manual) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
@@ -775,9 +674,9 @@ pub unsafe extern "C" fn probe_manual_disable(ptr: *mut Manual) -> i32 {
 }
 
 /// Toggle the Manual Health Probe
+///
 /// # Safety
-/// Toggle the Manual Health Probe
-/// This will set the check to the opposite of the current value
+/// Toggle the Manual Health Probe. This will invert the current value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_manual_toggle(ptr: *mut Manual) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
@@ -790,22 +689,16 @@ pub unsafe extern "C" fn probe_manual_toggle(ptr: *mut Manual) -> i32 {
 }
 
 /// Check the Manual Health Probe
+///
 /// # Safety
-/// Check the Manual Health Probe
-/// This will return the current value of the check
+/// Check the Manual Health Probe. Returns `1` when enabled, `0` when disabled, or `-1` on null/error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_manual_check(ptr: *mut Manual) -> i32 {
     ffi_helpers::null_pointer_check!(ptr, -1);
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
     catch_panic!(
         let probe = unsafe { &*ptr };
-
-        Ok(probe.check(now.try_into()?) as i32)
+        Ok(probe.is_enabled() as i32)
     )
 }
 
@@ -829,7 +722,7 @@ pub unsafe extern "C" fn probe_kick_new(name: *const libc::c_char, margin_ms: u6
     )
 }
 
-/// Free Health Probe
+/// Free Kick Health Probe
 ///
 /// # Safety
 /// Free the Health Probe. The object must be created with HaMS library
@@ -839,11 +732,7 @@ pub unsafe extern "C" fn probe_kick_free(ptr: *mut Kick) -> i32 {
 
     catch_panic!(
         let probe = unsafe { Box::from_raw(ptr) };
-
-        // let name = &probe.name();
-
-        // let name = CString::from_raw(probe.name());
-        info!("Releasing kick probe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
+        info!("Releasing kick probe: {}", probe.name());
         drop(probe);
         Ok(1)
     )
@@ -864,18 +753,17 @@ pub unsafe extern "C" fn probe_kick_kick(ptr: *mut Kick) -> i32 {
     )
 }
 
-/// Return a boxed health probe from the manual health probe
+/// Return a boxed health probe from the kick health probe.
+///
 /// # Safety
-/// Return a boxed health probe from the manual health probe
+/// `ptr` must be a valid [`Kick`] pointer created by [`probe_kick_new`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn probe_kick_boxed(ptr: *mut Kick) -> *mut BoxedHealthProbe<'static> {
+pub unsafe extern "C" fn probe_kick_boxed(ptr: *mut Kick) -> *mut BoxedHealthProbe {
     ffi_helpers::null_pointer_check!(ptr);
 
     catch_panic!(
         let probe = unsafe { (*ptr).clone() };
-        let boxed_probe = BoxedHealthProbe::new(probe);
-
-        Ok(boxed_probe.into_raw() as *mut BoxedHealthProbe<'static>)
+        Ok(BoxedHealthProbe::new(probe).into_raw())
     )
 }
 
@@ -906,14 +794,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8079").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
         assert_ne!(my_hams, ptr::null_mut());
@@ -961,14 +847,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8079").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -985,16 +869,9 @@ mod tests {
     fn null_init_name() {
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8079").unwrap();
-        let c_logging = true;
 
-        let my_hams = unsafe {
-            hams_new(
-                ptr::null(),
-                c_library_version.as_ptr(),
-                c_address.as_ptr(),
-                c_logging,
-            )
-        };
+        let my_hams =
+            unsafe { hams_new(ptr::null(), c_library_version.as_ptr(), c_address.as_ptr()) };
 
         assert_eq!(my_hams, ptr::null_mut());
 
@@ -1010,16 +887,8 @@ mod tests {
     fn null_init_address() {
         let c_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
-        let c_logging = true;
 
-        let my_hams = unsafe {
-            hams_new(
-                c_name.as_ptr(),
-                c_library_version.as_ptr(),
-                ptr::null(),
-                c_logging,
-            )
-        };
+        let my_hams = unsafe { hams_new(c_name.as_ptr(), c_library_version.as_ptr(), ptr::null()) };
 
         assert_eq!(my_hams, ptr::null_mut());
 
@@ -1036,14 +905,12 @@ mod tests {
         let c_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("noaddress:noport").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1138,14 +1005,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8077").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1180,14 +1045,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8078").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1203,7 +1066,6 @@ mod tests {
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1234,14 +1096,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8079").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
         assert_ne!(my_hams, ptr::null_mut());
@@ -1253,26 +1113,17 @@ mod tests {
         let my_probe = unsafe { probe_manual_new(c_probe_name.as_ptr(), true) };
         assert_ne!(my_probe, ptr::null_mut());
 
-        // let check_response = unsafe { hams_alive_check(my_hams) };
-        // assert_eq!(check_response, 1);
-
         let probe_boxed = unsafe { probe_manual_boxed(my_probe) };
         assert_ne!(probe_boxed, ptr::null_mut());
 
         let retval = unsafe { hams_alive_insert(my_hams, probe_boxed) };
         assert_eq!(retval, 1);
 
-        // let check_response = unsafe { hams_alive_check(my_hams) };
-        // assert_eq!(check_response, 1);
-
         let probe_boxed = unsafe { probe_manual_boxed(my_probe) };
         assert_ne!(probe_boxed, ptr::null_mut());
 
         let retval = unsafe { hams_alive_remove(my_hams, probe_boxed) };
         assert_eq!(retval, 1);
-
-        // let check_response = unsafe { hams_alive_check(my_hams) };
-        // assert_eq!(check_response, 1);
 
         let retval = unsafe { probe_manual_free(my_probe) };
         assert_eq!(retval, 1);
@@ -1287,7 +1138,6 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8076").unwrap();
-        let c_logging = true;
 
         let state = 0;
         extern "C" fn shutdown_callback(state: *mut c_void) {
@@ -1300,7 +1150,6 @@ mod tests {
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1322,6 +1171,7 @@ mod tests {
 
         let retval = unsafe { hams_deregister_shutdown(my_hams) };
         assert_eq!(retval, FFIEnum::Success as i32);
+        assert_eq!(unsafe { hams_free(my_hams) }, 1);
     }
 
     // Test startup task insert
@@ -1332,14 +1182,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8075").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1366,14 +1214,12 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8073").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
@@ -1400,20 +1246,16 @@ mod tests {
         let c_library_name = std::ffi::CString::new("name").unwrap();
         let c_library_version = std::ffi::CString::new("0.0.0").unwrap();
         let c_address = std::ffi::CString::new("0.0.0.0:8074").unwrap();
-        let c_logging = true;
 
         let my_hams = unsafe {
             hams_new(
                 c_library_name.as_ptr(),
                 c_library_version.as_ptr(),
                 c_address.as_ptr(),
-                c_logging,
             )
         };
 
         let c_probe_name = std::ffi::CString::new("http_alive_probe").unwrap();
-        // Use a URL that will likely fail or succeed but shouldn't panic.
-        // We just want to check runtime compatibility.
         let c_url = std::ffi::CString::new("http://example.com").unwrap();
         let http_probe =
             unsafe { probe_http_new(c_probe_name.as_ptr(), c_url.as_ptr(), std::ptr::null(), 0) };
@@ -1437,6 +1279,7 @@ mod tests {
 
     #[test]
     fn probe_free_releases_boxed_probes() {
+        use crate::probe::custom::{probe_custom_boxed, probe_custom_free, probe_custom_new};
         use crate::probe::dns::{probe_dns_boxed, probe_dns_free, probe_dns_new};
         use crate::probe::http::{probe_http_boxed, probe_http_free, probe_http_new};
         use crate::probe::tcp::{probe_tcp_boxed, probe_tcp_free, probe_tcp_new};
@@ -1479,6 +1322,17 @@ mod tests {
         assert!(!tcp_boxed.is_null());
         assert_eq!(unsafe { probe_free(tcp_boxed) }, 1);
         assert_eq!(unsafe { probe_tcp_free(tcp) }, 1);
+
+        extern "C" fn custom_cb(_state: *const c_void) -> i32 {
+            1
+        }
+        let custom =
+            unsafe { probe_custom_new(c_name.as_ptr(), Some(custom_cb), None, ptr::null_mut()) };
+        assert!(!custom.is_null());
+        let custom_boxed = unsafe { probe_custom_boxed(custom) };
+        assert!(!custom_boxed.is_null());
+        assert_eq!(unsafe { probe_free(custom_boxed) }, 1);
+        assert_eq!(unsafe { probe_custom_free(custom) }, 1);
     }
 
     #[test]
@@ -1497,13 +1351,13 @@ mod tests {
         assert!(!ptr.is_null());
 
         let probe = unsafe { &*ptr };
-        assert_eq!(probe.check(0), 1);
+        assert!(probe.is_healthy());
 
         thread::sleep(Duration::from_millis(250));
-        assert_eq!(probe.check(0), 0);
+        assert!(!probe.is_healthy());
 
         assert_eq!(unsafe { probe_kick_kick(ptr) }, 1);
-        assert_eq!(probe.check(0), 1);
+        assert!(probe.is_healthy());
 
         assert_eq!(unsafe { probe_kick_free(ptr) }, 1);
     }
@@ -1536,7 +1390,7 @@ mod tests {
         let c_name = std::ffi::CString::new("err_test").unwrap();
         let c_version = std::ffi::CString::new("0.1.0").unwrap();
         let c_addr = std::ffi::CString::new("not_an_addr").unwrap();
-        let ptr = unsafe { hams_new(c_name.as_ptr(), c_version.as_ptr(), c_addr.as_ptr(), false) };
+        let ptr = unsafe { hams_new(c_name.as_ptr(), c_version.as_ptr(), c_addr.as_ptr()) };
         assert!(ptr.is_null());
 
         let len = hams_last_error_length();

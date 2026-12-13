@@ -1,8 +1,5 @@
-use super::Probe;
-use crate::{
-    ffi::{self, ffitraits::BoxedHealthProbe},
-    hamserror::HamsError,
-};
+use super::{BoxedProbe, Probe};
+use crate::{ffi, hamserror::HamsError};
 use log::info;
 use std::sync::Arc;
 
@@ -35,12 +32,9 @@ impl ProbeDnsInner {
         Ok(Self { c })
     }
 
-    fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         let c = unsafe { ffi::probe_dns_boxed(self.c) };
-        if c.is_null() {
-            return Err(crate::hamserror::last_ffi_error("Failed to box Dns Probe"));
-        }
-        unsafe { Ok(BoxedHealthProbe::from_raw(c as *mut ())) }
+        unsafe { BoxedProbe::from_raw(c) }
     }
 }
 
@@ -52,11 +46,6 @@ pub struct ProbeDns {
 
 impl ProbeDns {
     /// Construct a new DNS probe
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the probe
-    /// * `host` - The hostname to resolve
     pub fn new(name: &str, host: &str) -> Result<Self, HamsError> {
         Ok(Self {
             inner: Arc::new(ProbeDnsInner::new(name, host)?),
@@ -65,7 +54,7 @@ impl ProbeDns {
 }
 
 impl Probe for ProbeDns {
-    fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         self.inner.boxed()
     }
 }

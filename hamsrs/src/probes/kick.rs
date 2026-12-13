@@ -2,9 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use log::{error, info};
 
-use super::Probe;
+use super::{BoxedProbe, Probe};
 
-use crate::ffi::ffitraits::BoxedHealthProbe;
 use crate::{ffi, hamserror::HamsError};
 
 #[derive(Debug)]
@@ -57,47 +56,28 @@ impl ProbeKickInner {
         Ok(())
     }
 
-    fn boxed(&self) -> Result<ffi::BProbe, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         // SAFETY: `self.c` is valid.
         let c = unsafe { ffi::probe_kick_boxed(self.c) };
-
-        if c.is_null() {
-            return Err(crate::hamserror::last_ffi_error("Could not box probe"));
-        }
-        // SAFETY: `c` is a valid pointer returned from ffi.
-        let probe = unsafe { BoxedHealthProbe::from_raw(c as *mut ()) };
-
-        Ok(probe)
+        unsafe { BoxedProbe::from_raw(c) }
     }
 }
 
 /// A probe that requires periodic "kicking" to remain healthy.
-///
-/// This probe expects the application to call `kick()` at least once within the specified `margin` duration.
-/// If `kick()` is not called within that time window, the probe will transition to an unhealthy state.
-/// This is useful for monitoring watchdog timers or heartbeat mechanisms.
 #[derive(Clone, Debug)]
 pub struct ProbeKick {
     inner: Arc<ProbeKickInner>,
 }
 
 impl Probe for ProbeKick {
-    fn boxed(&self) -> Result<ffi::BProbe, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         self.inner.boxed()
     }
 }
 
 impl ProbeKick {
     /// Construct a new kick probe
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the probe
-    /// * `margin` - The time duration within which the probe must be kicked to remain healthy.
-    pub fn new<S: Into<String>>(
-        name: S,
-        margin: Duration,
-    ) -> Result<ProbeKick, crate::hamserror::HamsError>
+    pub fn new<S: Into<String>>(name: S, margin: Duration) -> Result<ProbeKick, HamsError>
     where
         S: std::fmt::Display,
     {
@@ -107,14 +87,13 @@ impl ProbeKick {
     }
 
     /// Update the last kicked time to now, resetting the watchdog timer.
-    pub fn kick(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn kick(&self) -> Result<(), HamsError> {
         self.inner.kick()
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use tokio_util::sync::CancellationToken;
 
     use crate::hams::config::HamsConfig;
@@ -125,32 +104,16 @@ mod tests {
     fn test_probe_kick() {
         let probe = ProbeKick::new("test_probe_kick", Duration::from_secs(1)).unwrap();
         probe.kick().unwrap();
-
         drop(probe);
     }
 
-    #[test]
-    fn test_probe_kick_fail() {
-        let probe = ProbeKick::new("test_probe_kick_fail", Duration::from_secs(1)).unwrap();
-        probe.kick().unwrap();
-
-        drop(probe);
-    }
-
-    /// Add Kick Probe to Hams
     #[test]
     fn add_kick_probe_to_hams() {
         let hams =
             crate::hams::Hams::new(CancellationToken::new(), &HamsConfig::default()).unwrap();
         let probe_kick = ProbeKick::new("test", Duration::from_secs(1)).unwrap();
 
-        println!("Probe: {probe_kick:?}");
-        let _p2 = probe_kick.clone();
-
-        println!("Probe: {:?}", probe_kick);
-
         hams.alive_insert(probe_kick.clone()).unwrap();
-        println!("Probe added to hams: {probe_kick:?}");
         hams.alive_remove(&probe_kick).unwrap();
     }
 
@@ -159,19 +122,17 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
-        let port = 18091;
         let config = crate::hams::config::HamsConfig {
-            address: format!("127.0.0.1:{port}").parse().unwrap(),
+            address: "127.0.0.1:0".parse().unwrap(),
             name: "kick_expiry_test".to_string(),
             version: "0.1.0".to_string(),
-            logging: false,
         };
         let hams = crate::hams::Hams::new(CancellationToken::new(), &config).unwrap();
         let probe_kick = ProbeKick::new("kick_200ms", Duration::from_millis(200)).unwrap();
 
         hams.alive_insert(probe_kick.clone()).unwrap();
         hams.start().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let port = hams.bound_port().unwrap().unwrap();
 
         let get_alive_status = || -> String {
             let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();

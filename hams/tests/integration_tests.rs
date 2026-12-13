@@ -1,6 +1,9 @@
 use hams::hams::Hams;
 use hams::hams::config::HamsConfig;
-use std::time::Duration;
+use hams::probe::http::HttpProbe;
+use hams::probe::{AsyncHealthProbe, manual::Manual};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::time::sleep;
 
 #[tokio::test]
@@ -14,7 +17,6 @@ async fn test_http_alive_endpoint() {
         name: "test_service".to_string(),
         version: "0.1.0".to_string(),
         address,
-        logging: true,
     };
 
     let mut hams = Hams::new(config);
@@ -50,7 +52,6 @@ async fn test_http_ready_endpoint() {
         name: "test_service_ready".to_string(),
         version: "0.1.0".to_string(),
         address,
-        logging: true,
     };
 
     let mut hams = Hams::new(config);
@@ -82,7 +83,6 @@ async fn test_http_version_endpoint() {
         name: "version_test".to_string(),
         version: "1.2.3".to_string(),
         address,
-        logging: true,
     };
 
     let mut hams = Hams::new(config);
@@ -117,7 +117,6 @@ async fn test_http_metrics_endpoint() {
         name: "metrics_test".to_string(),
         version: "1.0.0".to_string(),
         address,
-        logging: true,
     };
 
     let mut hams = Hams::new(config);
@@ -167,7 +166,6 @@ async fn test_concurrent_requests() {
         name: "concurrent_test".to_string(),
         version: "1.0.0".to_string(),
         address,
-        logging: true,
     };
 
     let mut hams = Hams::new(config);
@@ -209,7 +207,6 @@ async fn test_synchronous_bind_and_ephemeral_port() {
         name: "ephemeral_test".to_string(),
         version: "0.1.0".to_string(),
         address: "127.0.0.1:0".parse().unwrap(),
-        logging: false,
     };
 
     let mut hams = Hams::new(config);
@@ -246,7 +243,6 @@ async fn test_synchronous_bind_failure_on_occupied_port() {
         name: "bind_fail_test".to_string(),
         version: "0.1.0".to_string(),
         address: occupied_addr,
-        logging: false,
     };
 
     let mut hams = Hams::new(config);
@@ -269,20 +265,17 @@ async fn test_synchronous_bind_failure_on_occupied_port() {
 #[tokio::test]
 async fn test_synchronous_startup_task_failure() {
     use hams::hams::config::TaskConfig;
-    use hams::probe::{FFIProbe, manual::Manual};
-    use std::sync::Arc;
 
     let config = HamsConfig {
         name: "startup_fail_test".to_string(),
         version: "0.1.0".to_string(),
         address: "127.0.0.1:0".parse().unwrap(),
-        logging: false,
     };
 
     let mut hams = Hams::new(config);
     let failing = Manual::new("always_fail", false);
     hams.startup_task_insert(
-        Arc::new(FFIProbe::from(failing)),
+        Arc::new(failing),
         TaskConfig {
             retries: 1,
             sleep_ms: 10,
@@ -306,16 +299,12 @@ async fn test_synchronous_startup_task_failure() {
 
 #[tokio::test]
 async fn test_graceful_drain_via_http_shutdown_endpoint() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let config = HamsConfig {
         name: "drain_http_test".to_string(),
         version: "0.1.0".to_string(),
         address: "127.0.0.1:0".parse().unwrap(),
-        logging: false,
     };
 
     let mut hams = Hams::new(config);
@@ -417,7 +406,6 @@ async fn test_programmatic_drain_and_double_start() {
         name: "prog_drain_test".to_string(),
         version: "0.1.0".to_string(),
         address: "127.0.0.1:0".parse().unwrap(),
-        logging: false,
     };
 
     let mut hams = Hams::new(config);
@@ -463,7 +451,7 @@ fn test_ffi_bound_port_drain_and_bind_error() {
     let addr = CString::new("127.0.0.1:0").unwrap();
 
     unsafe {
-        let h = hams::hams_new(name.as_ptr(), version.as_ptr(), addr.as_ptr(), false);
+        let h = hams::hams_new(name.as_ptr(), version.as_ptr(), addr.as_ptr());
         assert!(!h.is_null());
 
         assert_eq!(hams::hams_bound_port(h), 0);
@@ -496,11 +484,185 @@ fn test_ffi_bound_port_drain_and_bind_error() {
         // Bind conflict populates last_error
         let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let occupied = CString::new(blocker.local_addr().unwrap().to_string()).unwrap();
-        let h2 = hams::hams_new(name.as_ptr(), version.as_ptr(), occupied.as_ptr(), false);
+        let h2 = hams::hams_new(name.as_ptr(), version.as_ptr(), occupied.as_ptr());
         assert!(!h2.is_null());
         assert_ne!(hams::hams_start(h2), hams::error::FFIEnum::Success as i32);
         assert!(hams::hams_last_error_length() > 0);
         hams::hams_clear_last_error();
         assert_eq!(hams::hams_free(h2), hams::error::FFIEnum::Success as i32);
     }
+}
+
+#[tokio::test]
+async fn test_ffi_custom_probe_http_ready_and_cleanup() {
+    use hams::probe::custom::{probe_custom_boxed, probe_custom_free, probe_custom_new};
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    struct ProbeState {
+        status: AtomicI32,
+        freed: Arc<AtomicUsize>,
+    }
+
+    extern "C" fn custom_check(state: *const libc::c_void) -> i32 {
+        let st = unsafe { &*(state as *const ProbeState) };
+        st.status.load(Ordering::SeqCst)
+    }
+
+    extern "C" fn custom_free(state: *mut libc::c_void) {
+        if !state.is_null() {
+            let st = unsafe { Box::from_raw(state as *mut ProbeState) };
+            st.freed.fetch_add(1, Ordering::SeqCst);
+            drop(st);
+        }
+    }
+
+    let freed_count = Arc::new(AtomicUsize::new(0));
+    let state_ptr = Box::into_raw(Box::new(ProbeState {
+        status: AtomicI32::new(1),
+        freed: freed_count.clone(),
+    }));
+
+    let h_name = CString::new("ffi_custom_http").unwrap();
+    let h_ver = CString::new("0.1.0").unwrap();
+    let h_addr = CString::new("127.0.0.1:0").unwrap();
+    let p_name = CString::new("custom_dep").unwrap();
+
+    unsafe {
+        let h = hams::hams_new(h_name.as_ptr(), h_ver.as_ptr(), h_addr.as_ptr());
+        assert!(!h.is_null());
+
+        let custom = probe_custom_new(
+            p_name.as_ptr(),
+            Some(custom_check),
+            Some(custom_free),
+            state_ptr as *mut libc::c_void,
+        );
+        assert!(!custom.is_null());
+
+        let boxed = probe_custom_boxed(custom);
+        assert_eq!(hams::hams_ready_insert(h, boxed), 1);
+
+        // Early free of handle keeps shared Arc alive inside HaMS
+        assert_eq!(probe_custom_free(custom), 1);
+        assert_eq!(freed_count.load(Ordering::SeqCst), 0);
+
+        assert_eq!(hams::hams_start(h), 1);
+        let port = hams::hams_bound_port(h);
+        assert!(port > 0);
+
+        let client = reqwest::Client::new();
+        let ready_url = format!("http://127.0.0.1:{port}/hams/ready");
+
+        assert_eq!(
+            client.get(&ready_url).send().await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        // Unhealthy (0) -> 503
+        (&*state_ptr).status.store(0, Ordering::SeqCst);
+        assert_eq!(
+            client.get(&ready_url).send().await.unwrap().status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Negative error code (-5) -> 503 (no crash)
+        (&*state_ptr).status.store(-5, Ordering::SeqCst);
+        assert_eq!(
+            client.get(&ready_url).send().await.unwrap().status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Recover (1) -> 200
+        (&*state_ptr).status.store(1, Ordering::SeqCst);
+        assert_eq!(
+            client.get(&ready_url).send().await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert_eq!(hams::hams_stop(h), 1);
+        assert_eq!(hams::hams_free(h), 1);
+    }
+
+    assert_eq!(freed_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_custom_probe_blocking_callback_does_not_stall_reactor() {
+    use hams::probe::custom::{probe_custom_boxed, probe_custom_free, probe_custom_new};
+    use std::ffi::CString;
+
+    extern "C" fn slow_blocking_cb(_state: *const libc::c_void) -> i32 {
+        std::thread::sleep(Duration::from_millis(120));
+        1
+    }
+
+    let h_name = CString::new("blocking_iso_test").unwrap();
+    let h_ver = CString::new("0.1.0").unwrap();
+    let h_addr = CString::new("127.0.0.1:0").unwrap();
+    let p_name = CString::new("slow_custom").unwrap();
+
+    let (port, h_addr_num) = unsafe {
+        let h = hams::hams_new(h_name.as_ptr(), h_ver.as_ptr(), h_addr.as_ptr());
+        let custom = probe_custom_new(
+            p_name.as_ptr(),
+            Some(slow_blocking_cb),
+            None,
+            std::ptr::null_mut(),
+        );
+        assert!(!custom.is_null());
+        assert_eq!(hams::hams_ready_insert(h, probe_custom_boxed(custom)), 1);
+        assert_eq!(probe_custom_free(custom), 1);
+        assert_eq!(hams::hams_start(h), 1);
+        (hams::hams_bound_port(h), h as usize)
+    };
+
+    let client = reqwest::Client::new();
+    let ready_url = format!("http://127.0.0.1:{port}/hams/ready");
+    let version_url = format!("http://127.0.0.1:{port}/hams/version");
+
+    let ready_task = tokio::spawn({
+        let client = client.clone();
+        async move { client.get(&ready_url).send().await.unwrap().status() }
+    });
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t0 = Instant::now();
+    let ver_resp = client.get(&version_url).send().await.unwrap();
+    let ver_elapsed = t0.elapsed();
+    assert_eq!(ver_resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        ver_elapsed < Duration::from_millis(75),
+        "/hams/version stalled behind blocking custom probe: {ver_elapsed:?}"
+    );
+    assert_eq!(ready_task.await.unwrap(), reqwest::StatusCode::OK);
+
+    unsafe {
+        let h = h_addr_num as *mut hams::hams::Hams;
+        assert_eq!(hams::hams_stop(h), 1);
+        assert_eq!(hams::hams_free(h), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_consolidated_async_http_probe_against_live_hams() {
+    let config = HamsConfig {
+        name: "http_target".to_string(),
+        version: "0.1.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut hams = Hams::new(config);
+    hams.start().expect("start target hams");
+    let port = hams.bound_port().expect("bound port");
+
+    let probe = HttpProbe::new(
+        "version_http",
+        &format!("http://127.0.0.1:{port}/hams/version"),
+        None,
+    )
+    .expect("construct HttpProbe");
+    assert!(probe.check(SystemTime::now()).await.unwrap());
+
+    hams.stop().expect("stop target hams");
+    assert!(!probe.check(SystemTime::now()).await.unwrap());
 }

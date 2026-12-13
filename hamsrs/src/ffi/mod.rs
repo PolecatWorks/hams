@@ -1,23 +1,23 @@
-pub mod ffitraits;
-
 use ffi_log2::LogParam;
 use libc::c_void;
-use log::STATIC_MAX_LEVEL;
-
-use self::ffitraits::BoxedHealthProbe;
 
 /// Opaque object representing HaMS objects.
 /// Low level API access to the CAPI based on Rustonomican book (https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs)
 /// This is a zero-sized type, which is a type that has no values. This type is used to represent the opaque object.
-///
 #[repr(C)]
 pub struct Hams {
     _data: [u8; 0],
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
 
+/// Opaque object representing a type-erased boxed health probe in `libhams`.
+#[repr(C)]
+pub struct BoxedHealthProbe {
+    _data: [u8; 0],
+    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+}
+
 /// Opaque object representing HaMS Manual Probe objects.
-/// Low level API access to the CAPI
 #[repr(C)]
 pub struct ManualProbe {
     _data: [u8; 0],
@@ -48,14 +48,13 @@ pub struct TcpProbe {
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
 
-/// Opaque object representing HaMS Probe objects.
-/// Low level API access to the CAPI
-// #[repr(C)]
-// pub struct Probe {
-//     _data: [u8; 0],
-//     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
-// }
-pub type BProbe = BoxedHealthProbe<'static>;
+#[repr(C)]
+pub struct CustomProbe {
+    _data: [u8; 0],
+    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+}
+
+pub type BProbe = BoxedHealthProbe;
 
 #[link(name = "hams", kind = "dylib")]
 unsafe extern "C" {
@@ -66,7 +65,6 @@ unsafe extern "C" {
         name: *const libc::c_char,
         version: *const libc::c_char,
         address: *const libc::c_char,
-        logging: bool,
     ) -> *mut Hams;
     pub fn hams_free(hams: *mut Hams) -> i32;
     pub fn hams_start(hams: *mut Hams) -> i32;
@@ -82,7 +80,6 @@ unsafe extern "C" {
     ) -> i32;
     pub fn hams_deregister_shutdown(hams: *mut Hams) -> i32;
 
-    #[allow(improper_ctypes)]
     pub fn hams_alive_insert(hams: *mut Hams, probe: *mut BProbe) -> i32;
     pub fn hams_alive_remove(hams: *mut Hams, probe: *mut BProbe) -> i32;
     pub fn hams_ready_insert(hams: *mut Hams, probe: *mut BProbe) -> i32;
@@ -121,7 +118,7 @@ unsafe extern "C" {
 
     pub fn probe_manual_new(name: *const libc::c_char, valid: bool) -> *mut ManualProbe;
     pub fn probe_manual_free(probe: *mut ManualProbe) -> i32;
-    pub fn probe_manual_boxed(probe: *mut ManualProbe) -> *mut BoxedHealthProbe<'static>;
+    pub fn probe_manual_boxed(probe: *mut ManualProbe) -> *mut BProbe;
     pub fn probe_manual_enable(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_disable(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_toggle(probe: *mut ManualProbe) -> i32;
@@ -152,6 +149,15 @@ unsafe extern "C" {
     ) -> *mut TcpProbe;
     pub fn probe_tcp_free(probe: *mut TcpProbe) -> i32;
     pub fn probe_tcp_boxed(probe: *mut TcpProbe) -> *mut BProbe;
+
+    pub fn probe_custom_new(
+        name: *const libc::c_char,
+        check_cb: Option<extern "C" fn(*const c_void) -> i32>,
+        free_state_cb: Option<extern "C" fn(*mut c_void)>,
+        state: *mut c_void,
+    ) -> *mut CustomProbe;
+    pub fn probe_custom_free(probe: *mut CustomProbe) -> i32;
+    pub fn probe_custom_boxed(probe: *mut CustomProbe) -> *mut BProbe;
 
     pub fn probe_free(probe: *mut BProbe) -> i32;
 }

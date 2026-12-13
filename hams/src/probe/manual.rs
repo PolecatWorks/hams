@@ -1,157 +1,107 @@
-/// Manual probe provides a liveness probe that is explicitly enabled and disabled.
-use super::HealthProbe;
-use libc::time_t;
-use std::{
-    ffi::{CString, c_char},
-    sync::{Arc, Mutex},
+//! Manual probe providing an explicitly toggled liveness or readiness check.
+
+use async_trait::async_trait;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+use std::time::SystemTime;
 
-#[derive(Debug, Hash, PartialEq)]
-struct Inner {
-    valid: bool,
-}
+use crate::error::HamsError;
 
-/// A liveness check that is manually controlled. Allowing the developer to
-/// enable,  disable or toggle it as appropriate.
+use super::AsyncHealthProbe;
+
+/// A health check that is manually controlled, allowing the developer to
+/// enable, disable, or toggle it atomically.
 #[derive(Debug, Clone)]
 pub struct Manual {
     name: String,
-    c_name: CString,
-    enabled: Arc<Mutex<Inner>>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl Manual {
-    /// Create a new Manual probe with the given name and enabled state
+    /// Create a new [`Manual`] probe with the given name and initial enabled state.
     pub fn new<S: Into<String>>(name: S, enabled: bool) -> Self {
-        let name_str = name.into();
         Self {
-            c_name: CString::new(name_str.clone()).expect("CString::new failed"),
-            name: name_str,
-            enabled: Arc::new(Mutex::new(Inner { valid: enabled })),
+            name: name.into(),
+            enabled: Arc::new(AtomicBool::new(enabled)),
         }
     }
 
-    /// Enable the probe
+    /// Return the probe name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Enable the probe.
     pub fn enable(&self) {
-        self.enabled.lock().unwrap().valid = true;
+        self.enabled.store(true, Ordering::SeqCst);
     }
 
-    /// Disable the probe
+    /// Disable the probe.
     pub fn disable(&self) {
-        self.enabled.lock().unwrap().valid = false;
+        self.enabled.store(false, Ordering::SeqCst);
     }
 
-    /// Toggle the probe
+    /// Toggle the probe and return its previous value implicitly via atomic XOR.
     pub fn toggle(&self) {
-        let mut inner = self.enabled.lock().unwrap();
-        inner.valid = !inner.valid;
+        self.enabled.fetch_xor(true, Ordering::SeqCst);
     }
 
-    // pub fn boxed_probe(&self) -> BoxedHealthProbe<'static> {
-    //     BoxedHealthProbe::new(self.clone())
-    // }
-}
-
-impl HealthProbe for Manual {
-    #[doc = "Name of the probe"]
-    #[doc = "Name of the probe"]
-    fn name(&self) -> *const c_char {
-        self.c_name.as_ptr()
-    }
-
-    fn check(&self, _time: time_t) -> i32 {
-        self.enabled.lock().unwrap().valid as i32
+    /// Return whether the probe is currently enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
     }
 }
 
-// impl Into<FFIProbe> for Manual {
-//     fn into(self) -> FFIProbe {
-//         FFIProbe::from(BoxedHealthProbe::new(self))
-//     }
-// }
+#[async_trait]
+impl AsyncHealthProbe for Manual {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
+        Ok(self.is_enabled())
+    }
+}
 
 #[cfg(test)]
 mod tests {
-
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
 
-    #[test]
-    fn test_manual() {
-        let mut probe = Manual::new("test", true);
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_manual() {
+        let probe = Manual::new("test", true);
 
-        let time_now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .try_into()
-            .unwrap();
+        assert_eq!(probe.name(), "test");
+        assert!(probe.is_enabled());
+        assert!(probe.check(SystemTime::now()).await.unwrap());
 
-        assert!(probe.check(time_now) == 1);
         probe.disable();
-        assert!(probe.check(time_now) == 0);
-        probe.enable();
-        assert!(probe.check(time_now) == 1);
-        probe.toggle();
-        assert!(probe.check(time_now) == 0);
-        probe.toggle();
-        assert!(probe.check(time_now) == 1);
+        assert!(!probe.is_enabled());
+        assert!(!probe.check(SystemTime::now()).await.unwrap());
 
-        drop(probe);
+        probe.enable();
+        assert!(probe.is_enabled());
+        assert!(probe.check(SystemTime::now()).await.unwrap());
+
+        probe.toggle();
+        assert!(!probe.is_enabled());
+        probe.toggle();
+        assert!(probe.is_enabled());
     }
 
-    // Test that clone of Manual refers to same inner
     #[test]
-    fn test_manual_clone() {
-        let mut probe = Manual::new("test", true);
+    fn test_manual_clone_shares_atomic_state() {
+        let probe = Manual::new("test", true);
         let probe2 = probe.clone();
 
-        let time_now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .try_into()
-            .unwrap();
-
-        assert!(probe.check(time_now) == 1);
-        assert!(probe2.check(time_now) == 1);
+        assert!(probe.is_enabled());
+        assert!(probe2.is_enabled());
         probe.disable();
 
-        assert!(probe.check(time_now) == 0);
-        assert!(probe2.check(time_now) == 0);
-
-        drop(probe);
-        drop(probe2);
+        assert!(!probe.is_enabled());
+        assert!(!probe2.is_enabled());
     }
-
-    // Test that the probe can be inserted into a HealthCheck
-    // #[tokio::test]
-    // async fn test_insert() {
-    //     let mut manual = Manual::new("test", true);
-
-    //     // let probe = BoxedHealthProbe::new(manual.clone());
-    //     let probe = BoxedHealthProbe::new(manual.clone());
-
-    //     assert!(probe.check(Instant::now()).unwrap());
-
-    //     manual.toggle();
-
-    //     assert!(!probe.check(Instant::now()).unwrap());
-
-    //     let check = crate::health::check::HealthCheck::new("test");
-
-    //     check.async_insert(FFIProbe::from(manual.clone())).await;
-
-    //     assert_eq!(check.probes.lock().await.len(), 1);
-
-    //     let new_probe = BoxedHealthProbe::new(manual.clone());
-
-    //     let x = Box::new(FFIProbe::from(new_probe)) as Box<dyn AsyncHealthProbe>;
-
-    //     blocking_probe_remove(&check, &manual).await;
-    //     // check.remove(&x);
-
-    //     assert_eq!(check.probes.lock().await.len(), 0);
-    // }
 }

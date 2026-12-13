@@ -21,13 +21,11 @@ tokio = { version = "^1", features = ["full"] }
 tokio-util = "~0.7"
 futures = "~0.3"
 serde = { version = "~1.0", features = ['std', 'derive'] }
-serde_with = { version = "~3.16", features = ["time_0_3", "macros"] }
 serde_json = { version="~1.0" }
 aquamarine = { version =  "~0.6" }
-thin_trait_object = { version = "~1.1" }
 thiserror = "~2.0"
 url = { version = "2", features = ["serde"] }
-reqwest = { version = "^0.12", default-features = false, features = ["json", "blocking"] }
+reqwest = { version = "^0.12", default-features = false, features = ["json"] }
 
 # Remove async-trait when rust supports dynamic dispatch in async Traits: https://blog.rust-lang.org/2023/12/21/async-fn-rpit-in-traits.html
 async-trait = "~0.1"

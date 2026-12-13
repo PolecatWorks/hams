@@ -18,6 +18,23 @@
 
 static _Atomic int g_log_count = 0;
 static _Atomic int g_prometheus_free_count = 0;
+static _Atomic int g_custom_freed = 0;
+
+struct CustomState {
+    _Atomic int healthy;
+};
+
+static int32_t c_custom_check(const void *state) {
+    const struct CustomState *st = (const struct CustomState *)state;
+    return atomic_load(&st->healthy) ? 1 : 0;
+}
+
+static void c_custom_free_state(void *state) {
+    if (state != NULL) {
+        free(state);
+        atomic_fetch_add(&g_custom_freed, 1);
+    }
+}
 
 static bool c_log_enabled(struct ExternCMetadata logdata) {
     (void)logdata;
@@ -197,7 +214,7 @@ int main(void) {
     hams_version_free(lib_version);
 
     // Verify FFI last-error forwarding on an invalid socket address.
-    struct Hams *invalid = hams_new("bad-addr", "0.1.0", "not-a-valid-address", false);
+    struct Hams *invalid = hams_new("bad-addr", "0.1.0", "not-a-valid-address");
     if (invalid != NULL) {
         fprintf(stderr, "expected hams_new to fail for invalid address\n");
         hams_free(invalid);
@@ -222,7 +239,7 @@ int main(void) {
         return 2;
     }
 
-    struct Hams *hams = hams_new("sample-c", "0.1.0", "127.0.0.1:0", true);
+    struct Hams *hams = hams_new("sample-c", "0.1.0", "127.0.0.1:0");
     if (hams == NULL) {
         print_last_error("hams_new failed");
         return 2;
@@ -236,6 +253,14 @@ int main(void) {
     int rc = 0;
     struct Manual *manual = NULL;
     struct Kick *kick = NULL;
+    struct CustomProbe *custom = NULL;
+    struct CustomState *custom_state = (struct CustomState *)malloc(sizeof(struct CustomState));
+    if (custom_state == NULL) {
+        hams_free(hams);
+        return 2;
+    }
+    atomic_init(&custom_state->healthy, 1);
+
     bool started = false;
     bool prometheus_registered = false;
 
@@ -316,6 +341,38 @@ int main(void) {
 
     if (probe_kick_kick(kick) != 1) {
         print_last_error("probe_kick_kick failed");
+        rc = 6;
+        goto cleanup;
+    }
+
+    custom = probe_custom_new("c_custom", c_custom_check, c_custom_free_state, custom_state);
+    if (custom == NULL) {
+        free(custom_state);
+        print_last_error("probe_custom_new failed");
+        rc = 6;
+        goto cleanup;
+    }
+    BoxedHealthProbe *alive_custom = probe_custom_boxed(custom);
+    if (alive_custom == NULL) {
+        print_last_error("probe_custom_boxed failed");
+        rc = 6;
+        goto cleanup;
+    }
+    if (hams_alive_insert(hams, alive_custom) != 1) {
+        print_last_error("hams_alive_insert(custom) failed");
+        rc = 6;
+        goto cleanup;
+    }
+    // Free handle early: HaMS retains shared Arc ownership, so destructor must not run yet.
+    if (probe_custom_free(custom) != 1) {
+        print_last_error("probe_custom_free failed");
+        custom = NULL;
+        rc = 6;
+        goto cleanup;
+    }
+    custom = NULL;
+    if (atomic_load(&g_custom_freed) != 0) {
+        fprintf(stderr, "expected custom state destructor NOT to run while probe is registered\n");
         rc = 6;
         goto cleanup;
     }
@@ -401,6 +458,20 @@ int main(void) {
         goto cleanup;
     }
 
+    // Custom probe failure flips /hams/alive to 503 and recovers to 200.
+    atomic_store(&custom_state->healthy, 0);
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 503) {
+        fprintf(stderr, "GET /hams/alive with unhealthy custom probe expected 503, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+    atomic_store(&custom_state->healthy, 1);
+    if (http_get_with_retry(port, "/hams/alive", &status, resp, sizeof(resp)) != 0 || status != 200) {
+        fprintf(stderr, "GET /hams/alive after custom probe recovery expected 200, got %d\n", status);
+        rc = 8;
+        goto cleanup;
+    }
+
     // Kubernetes preStop (/hams/shutdown) enters Draining: /hams/ready -> 503, /hams/alive -> 200.
     if (http_get_with_retry(port, "/hams/shutdown", &status, resp, sizeof(resp)) != 0 || status != 200) {
         fprintf(stderr, "GET /hams/shutdown expected 200, got %d\n", status);
@@ -436,6 +507,10 @@ cleanup:
         print_last_error("hams_deregister_prometheus failed");
         rc = rc == 0 ? 10 : rc;
     }
+    if (custom != NULL && probe_custom_free(custom) != 1) {
+        print_last_error("probe_custom_free failed");
+        rc = rc == 0 ? 10 : rc;
+    }
     if (kick != NULL && probe_kick_free(kick) != 1) {
         print_last_error("probe_kick_free failed");
         rc = rc == 0 ? 11 : rc;
@@ -447,6 +522,12 @@ cleanup:
     if (hams_free(hams) != 1) {
         print_last_error("hams_free failed");
         rc = rc == 0 ? 13 : rc;
+    }
+
+    if (rc == 0 && atomic_load(&g_custom_freed) != 1) {
+        fprintf(stderr, "expected c_custom_free_state to run once after hams_free, got %d\n",
+                atomic_load(&g_custom_freed));
+        rc = 13;
     }
 
     if (rc == 0 && atomic_load(&g_log_count) < 1) {

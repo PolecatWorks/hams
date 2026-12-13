@@ -91,6 +91,14 @@ fun interface PrometheusFreeCallback : Callback {
     fun invoke(ptr: Pointer?)
 }
 
+fun interface CustomCheckCallback : Callback {
+    fun invoke(state: Pointer?): Int
+}
+
+fun interface CustomFreeCallback : Callback {
+    fun invoke(state: Pointer?)
+}
+
 @Structure.FieldOrder("enabled", "log", "flush", "level")
 open class LogParam : Structure(ALIGN_GNUC) {
     @JvmField var enabled: EnabledCallback? = null
@@ -120,7 +128,7 @@ interface CHams : Library {
 
     fun hams_logger_init(param: LogParam.ByValue): Int
 
-    fun hams_new(name: String, version: String, address: String, logging: Boolean): Pointer?
+    fun hams_new(name: String, version: String, address: String): Pointer?
     fun hams_free(ptr: Pointer?): Int
     fun hams_start(ptr: Pointer?): Int
     fun hams_drain(ptr: Pointer?): Int
@@ -152,6 +160,15 @@ interface CHams : Library {
     fun probe_kick_free(ptr: Pointer?): Int
     fun probe_kick_boxed(ptr: Pointer?): Pointer?
     fun probe_kick_kick(ptr: Pointer?): Int
+
+    fun probe_custom_new(
+        name: String,
+        checkCb: CustomCheckCallback?,
+        freeStateCb: CustomFreeCallback?,
+        state: Pointer?,
+    ): Pointer?
+    fun probe_custom_free(ptr: Pointer?): Int
+    fun probe_custom_boxed(ptr: Pointer?): Pointer?
 
     fun probe_free(ptr: Pointer?): Int
 

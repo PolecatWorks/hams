@@ -1,65 +1,77 @@
-use libc::{c_char, c_int, time_t};
-use std::ffi::{CStr, CString};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+//! Asynchronous TCP socket connectivity probe.
+
+use async_trait::async_trait;
+use ffi_helpers::catch_panic;
+use libc::c_char;
+use log::info;
+use std::ffi::CStr;
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime};
 
 use crate::error::HamsError;
 
-use super::{BoxedHealthProbe, HealthProbe};
+use super::{AsyncHealthProbe, BoxedHealthProbe};
 
+/// Validate `host:port` or socket-address syntax without performing blocking DNS I/O.
+fn is_valid_host_port(addr: &str) -> bool {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return sock.port() > 0;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains(':') {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(port) if port > 0)
+}
+
+/// Probe that verifies async TCP connectivity to a target `host:port` within a timeout.
 #[derive(Debug, Clone)]
 pub struct TcpProbe {
     name: String,
-    c_name: CString,
     addr: String,
     timeout: Duration,
 }
 
 impl TcpProbe {
+    /// Construct a new [`TcpProbe`] validating the `addr` syntax without blocking on DNS.
     pub fn new<S: Into<String>>(name: S, addr: &str, timeout_ms: u64) -> Result<Self, HamsError> {
-        let name_str = name.into();
-        let c_name = CString::new(name_str.clone()).map_err(|e| HamsError::NulError(e))?;
-
-        // Validate address format
-        if addr.to_socket_addrs().is_err() {
-            return Err(HamsError::Message(format!("Invalid address: {}", addr)));
+        if !is_valid_host_port(addr) {
+            return Err(HamsError::Message(format!("Invalid address: {addr}")));
         }
 
         Ok(Self {
-            name: name_str,
-            c_name,
+            name: name.into(),
             addr: addr.to_string(),
             timeout: Duration::from_millis(timeout_ms),
         })
     }
+
+    /// Return the probe name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
-impl HealthProbe for TcpProbe {
-    fn name(&self) -> *const c_char {
-        self.c_name.as_ptr()
+#[async_trait]
+impl AsyncHealthProbe for TcpProbe {
+    fn name(&self) -> &str {
+        &self.name
     }
 
-    fn check(&self, _time: time_t) -> c_int {
-        match self.addr.to_socket_addrs() {
-            Ok(mut addrs) => {
-                // Try to connect to any of the resolved addresses
-                // We need to resolve again inside check because IPs might change
-                for addr in addrs {
-                    if TcpStream::connect_timeout(&addr, self.timeout).is_ok() {
-                        return 1;
-                    }
-                }
-                0
-            }
-            Err(_) => 0,
+    async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
+        match tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(&self.addr)).await {
+            Ok(Ok(_stream)) => Ok(true),
+            Ok(Err(_)) | Err(_) => Ok(false),
         }
     }
 }
 
-// FFI Exports
-use ffi_helpers::catch_panic;
-use log::info;
-
+/// Create a new [`TcpProbe`] over the C-API.
+///
+/// # Safety
+/// `name` and `addr` must be non-null NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_tcp_new(
     name: *const c_char,
@@ -82,23 +94,60 @@ pub unsafe extern "C" fn probe_tcp_new(
     )
 }
 
+/// Free a [`TcpProbe`] previously returned by [`probe_tcp_new`].
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer allocated by [`probe_tcp_new`] and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_tcp_free(ptr: *mut TcpProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     catch_panic!(
         let probe = unsafe { Box::from_raw(ptr) };
-        info!("Releasing TcpProbe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
+        info!("Releasing TcpProbe: {}", probe.name());
         drop(probe);
         Ok(1)
     )
 }
 
+/// Box a cloned [`TcpProbe`] handle into an opaque [`BoxedHealthProbe`] pointer.
+///
+/// # Safety
+/// `ptr` must be a valid pointer allocated by [`probe_tcp_new`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn probe_tcp_boxed(ptr: *mut TcpProbe) -> *mut BoxedHealthProbe<'static> {
+pub unsafe extern "C" fn probe_tcp_boxed(ptr: *mut TcpProbe) -> *mut BoxedHealthProbe {
     ffi_helpers::null_pointer_check!(ptr);
     catch_panic!(
         let probe = unsafe { (*ptr).clone() };
-        let boxed_probe = BoxedHealthProbe::new(probe);
-        Ok(boxed_probe.into_raw() as *mut BoxedHealthProbe<'static>)
+        Ok(BoxedHealthProbe::new(probe).into_raw())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_tcp_probe_syntactic_validation() {
+        assert!(TcpProbe::new("v4", "127.0.0.1:80", 100).is_ok());
+        assert!(TcpProbe::new("v6", "[::1]:8080", 100).is_ok());
+        assert!(TcpProbe::new("dns", "db.svc:5432", 100).is_ok());
+
+        assert!(TcpProbe::new("bad1", "invalid_addr", 100).is_err());
+        assert!(TcpProbe::new("bad2", ":80", 100).is_err());
+        assert!(TcpProbe::new("bad3", "host:0", 100).is_err());
+        assert!(TcpProbe::new("bad4", "127.0.0.1:0", 100).is_err());
+        assert!(TcpProbe::new("bad5", "host name:80", 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_tcp_probe_async_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let probe = TcpProbe::new("live_tcp", &addr.to_string(), 500).unwrap();
+        assert!(probe.check(SystemTime::now()).await.unwrap());
+
+        drop(listener);
+        assert!(!probe.check(SystemTime::now()).await.unwrap());
+    }
 }

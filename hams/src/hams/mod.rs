@@ -336,48 +336,58 @@ impl Hams {
         join_res?
     }
 
-    /// Insert probe to alive checks. Use BoxedHealthProbe to allow for FFI
-    pub fn alive_insert(&mut self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Insert probe to alive checks.
+    pub fn alive_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.alive.insert(probe)
     }
 
-    /// Remove probe from alive checks, Use BoxedHealthProbe to allow for FFI
-    pub fn alive_remove(&mut self, probe: &Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Remove probe from alive checks.
+    pub fn alive_remove(&mut self, probe: &dyn AsyncHealthProbe) -> bool {
         self.alive.remove(probe)
     }
 
-    /// Insert probe to ready checks. Use BoxedHealthProbe to allow for FFI
-    pub fn ready_insert(&mut self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Remove probe from alive checks by name.
+    pub fn alive_remove_by_name(&mut self, name: &str) -> bool {
+        self.alive.remove_by_name(name)
+    }
+
+    /// Insert probe to ready checks.
+    pub fn ready_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.ready.insert(probe)
     }
 
-    /// Remove probe from ready checks. Use BoxedHealthProbe to allow for FFI
-    pub fn ready_remove(&mut self, probe: &Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Remove probe from ready checks.
+    pub fn ready_remove(&mut self, probe: &dyn AsyncHealthProbe) -> bool {
         self.ready.remove(probe)
     }
 
-    /// Insert a probe into ready checks using an async-safe lock
-    pub async fn ready_insert_async(&self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
-        self.ready.insert_async(probe).await
+    /// Remove probe from ready checks by name.
+    pub fn ready_remove_by_name(&mut self, name: &str) -> bool {
+        self.ready.remove_by_name(name)
     }
 
-    /// Insert probe to startup checks. Use BoxedHealthProbe to allow for FFI
-    pub fn startup_insert(&mut self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Insert probe to startup checks.
+    pub fn startup_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.startup.insert(probe)
     }
 
-    /// Remove probe from startup checks. Use BoxedHealthProbe to allow for FFI
-    pub fn startup_remove(&mut self, probe: &Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    /// Remove probe from startup checks.
+    pub fn startup_remove(&mut self, probe: &dyn AsyncHealthProbe) -> bool {
         self.startup.remove(probe)
     }
 
+    /// Remove probe from startup checks by name.
+    pub fn startup_remove_by_name(&mut self, name: &str) -> bool {
+        self.startup.remove_by_name(name)
+    }
+
     /// Insert probe to preflight checks.
-    pub fn preflight_insert(&mut self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    pub fn preflight_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.preflights.insert(probe)
     }
 
     /// Insert probe to shutdown checks.
-    pub fn shutdown_insert(&mut self, probe: Box<dyn AsyncHealthProbe + 'static>) -> bool {
+    pub fn shutdown_insert(&mut self, probe: Arc<dyn AsyncHealthProbe>) -> bool {
         self.shutdowns.insert(probe)
     }
 
@@ -422,23 +432,19 @@ impl Hams {
                     };
 
                     if success {
-                        info!(
-                            "Task {}/{} succeeded",
-                            phase,
-                            probe.name().unwrap_or_default()
-                        );
+                        info!("Task {}/{} succeeded", phase, probe.name());
                         return Ok(());
                     } else {
                         if attempts >= config.retries {
                             error!(
                                 "Task {}/{} failed after {} attempts",
                                 phase,
-                                probe.name().unwrap_or_default(),
+                                probe.name(),
                                 attempts
                             );
                             return Err(HamsError::Message(format!(
                                 "Task {} failed",
-                                probe.name().unwrap_or_default()
+                                probe.name()
                             )));
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(config.sleep_ms)).await;
@@ -653,7 +659,7 @@ pub async fn webservice(
 #[cfg(test)]
 mod tests {
 
-    use crate::probe::{FFIProbe, manual::Manual};
+    use crate::probe::manual::Manual;
 
     use super::*;
     use std::time::Duration;
@@ -699,7 +705,7 @@ mod tests {
 
     #[test]
     fn test_prometheus_closure() {
-        let mut hams = Hams::new(HamsConfig::default());
+        let hams = Hams::new(HamsConfig::default());
 
         hams.register_prometheus_closure(|| "test closure".to_string())
             .expect("Registered prometheus closure");
@@ -738,33 +744,33 @@ mod tests {
         let probe1 = Manual::new("test_probe1", true);
 
         assert_eq!(hams.alive.len(), 0);
-        assert!(hams.alive_insert(FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.alive_insert(Arc::new(probe0.clone())));
         assert_eq!(hams.alive.len(), 1);
 
-        assert!(hams.alive.insert(FFIProbe::from(probe1.clone()).into()));
+        assert!(hams.alive.insert(Arc::new(probe1.clone())));
         assert_eq!(hams.alive.len(), 2);
 
         assert_eq!(hams.ready.len(), 0);
-        assert!(hams.ready_insert(FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.ready_insert(Arc::new(probe0.clone())));
         assert_eq!(hams.ready.len(), 1);
 
-        assert!(hams.ready.insert(FFIProbe::from(probe1.clone()).into()));
+        assert!(hams.ready.insert(Arc::new(probe1.clone())));
         assert_eq!(hams.ready.len(), 2);
 
-        assert!(hams.alive_remove(&FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.alive_remove(&probe0));
         assert_eq!(hams.alive.len(), 1);
 
-        assert!(hams.ready_remove(&FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.ready_remove(&probe0));
         assert_eq!(hams.ready.len(), 1);
 
         assert_eq!(hams.startup.len(), 0);
-        assert!(hams.startup_insert(FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.startup_insert(Arc::new(probe0.clone())));
         assert_eq!(hams.startup.len(), 1);
 
-        assert!(hams.startup.insert(FFIProbe::from(probe1.clone()).into()));
+        assert!(hams.startup.insert(Arc::new(probe1.clone())));
         assert_eq!(hams.startup.len(), 2);
 
-        assert!(hams.startup_remove(&FFIProbe::from(probe0.clone()).into()));
+        assert!(hams.startup_remove_by_name("test_probe0"));
         assert_eq!(hams.startup.len(), 1);
     }
 
@@ -772,7 +778,7 @@ mod tests {
 
     #[test]
     fn test_hams_shutdown_callback_state() {
-        let mut hams = Hams::new(HamsConfig::default());
+        let hams = Hams::new(HamsConfig::default());
 
         let mut state = 0;
 
@@ -798,7 +804,7 @@ mod tests {
 
     #[test]
     fn test_hams_shutdown_closure_state() {
-        let mut hams = Hams::new(HamsConfig::default());
+        let hams = Hams::new(HamsConfig::default());
 
         let state = Arc::new(Mutex::new(0));
         let state_clone = state.clone();
@@ -827,9 +833,8 @@ mod tests {
         let shutdown_probe = Manual::new("shutdown_probe", true);
 
         // Add startup task (should pass immediately)
-        // Wrap in FFIProbe to adapt sync HealthProbe to AsyncHealthProbe
         hams.startup_task_insert(
-            Arc::new(FFIProbe::from(startup_probe)),
+            Arc::new(startup_probe),
             TaskConfig {
                 // Short timeout, sleep, and 1 retry
                 retries: 1,
@@ -840,7 +845,7 @@ mod tests {
 
         // Add shutdown task
         hams.shutdown_task_insert(
-            Arc::new(FFIProbe::from(shutdown_probe)),
+            Arc::new(shutdown_probe),
             TaskConfig {
                 retries: 1,
                 sleep_ms: 10,
@@ -856,9 +861,5 @@ mod tests {
 
         // Stop hams (this runs shutdown tasks)
         hams.stop().expect("Stopped");
-
-        // Since we can't easily introspect the internal completion logs without mocking logger,
-        // we're relying on the fact that start/stop didn't error.
-        // A more robust test might check side effects if we had a probe that caused them.
     }
 }
