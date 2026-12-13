@@ -42,11 +42,11 @@ impl ProbeManualInner {
         let c = unsafe { ffi::probe_manual_new(c_name.as_ptr(), valid) };
 
         if c.is_null() {
-            return Err(crate::hamserror::HamsError::Message(
-                "Failed to create Probe object".to_string(),
+            return Err(crate::hamserror::last_ffi_error(
+                "Failed to create Probe object",
             ));
         }
-        Ok(ProbeManualInner { c: c.into() })
+        Ok(ProbeManualInner { c })
     }
 
     /// Enable the probe
@@ -54,9 +54,7 @@ impl ProbeManualInner {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_enable(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
-            return Err(crate::hamserror::HamsError::Message(
-                "Failed to enable Probe".to_string(),
-            ));
+            return Err(crate::hamserror::last_ffi_error("Failed to enable Probe"));
         }
         Ok(())
     }
@@ -65,9 +63,7 @@ impl ProbeManualInner {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_disable(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
-            return Err(crate::hamserror::HamsError::Message(
-                "Failed to disable Probe".to_string(),
-            ));
+            return Err(crate::hamserror::last_ffi_error("Failed to disable Probe"));
         }
         Ok(())
     }
@@ -77,9 +73,7 @@ impl ProbeManualInner {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_toggle(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
-            return Err(crate::hamserror::HamsError::Message(
-                "Failed to toggle Probe".to_string(),
-            ));
+            return Err(crate::hamserror::last_ffi_error("Failed to toggle Probe"));
         }
         Ok(())
     }
@@ -88,10 +82,7 @@ impl ProbeManualInner {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_check(self.c) };
         if retval == -1 {
-            // TODO: Retrieve the actual error from FFI and return it using: https://docs.rs/ffi_helpers/0.3.0/ffi_helpers/error_handling/index.html
-            return Err(crate::hamserror::HamsError::Message(
-                "Failed to check Probe".to_string(),
-            ));
+            return Err(crate::hamserror::last_ffi_error("Failed to check Probe"));
         }
         Ok(retval == 1)
     }
@@ -101,8 +92,7 @@ impl ProbeManualInner {
         let c = unsafe { ffi::probe_manual_boxed(self.c) };
 
         if c.is_null() {
-            // panic!("PUT GOOD ERROR HERE");
-            return Err(HamsError::Message("Could not box probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Could not box probe"));
         }
 
         // SAFETY: `c` is a valid pointer returned from ffi.

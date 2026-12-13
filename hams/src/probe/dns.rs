@@ -57,16 +57,15 @@ pub unsafe extern "C" fn probe_dns_new(name: *const c_char, host: *const c_char)
     ffi_helpers::null_pointer_check!(host);
 
     catch_panic!(
-        let name_str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-        let host_str = unsafe { CStr::from_ptr(host).to_str().unwrap() };
+        let name_str = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(HamsError::from)?;
+        let host_str = unsafe { CStr::from_ptr(host) }
+            .to_str()
+            .map_err(HamsError::from)?;
 
-        match DnsProbe::new(name_str, host_str) {
-            Ok(probe) => Ok(Box::into_raw(Box::new(probe))),
-            Err(e) => {
-                log::error!("Failed to create DnsProbe: {}", e);
-                Ok(std::ptr::null_mut())
-            }
-        }
+        let probe = DnsProbe::new(name_str, host_str)?;
+        Ok(Box::into_raw(Box::new(probe)))
     )
 }
 

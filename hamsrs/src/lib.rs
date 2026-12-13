@@ -29,8 +29,8 @@ pub fn hams_version() -> String {
 
 /// Initialise logging
 pub fn hams_logger_init(param: LogParam) -> Result<(), HamsError> {
-    if unsafe { ffi::hams_logger_init(param) } == 0 {
-        return Err(HamsError::Message("Logging did not register".to_string()));
+    if unsafe { ffi::hams_logger_init(param) } != hamserror::FFIEnum::Success as i32 {
+        return Err(hamserror::last_ffi_error("Logging did not register"));
     }
     Ok(())
 }

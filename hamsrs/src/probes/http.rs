@@ -34,8 +34,8 @@ impl ProbeHttpInner {
         let c =
             unsafe { ffi::probe_http_new(c_name.as_ptr(), c_url.as_ptr(), codes_ptr, codes_len) };
         if c.is_null() {
-            return Err(HamsError::Message(
-                "Failed to create Http Probe".to_string(),
+            return Err(crate::hamserror::last_ffi_error(
+                "Failed to create Http Probe",
             ));
         }
         Ok(Self { c })
@@ -44,7 +44,7 @@ impl ProbeHttpInner {
     fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
         let c = unsafe { ffi::probe_http_boxed(self.c) };
         if c.is_null() {
-            return Err(HamsError::Message("Failed to box Http Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Failed to box Http Probe"));
         }
         unsafe { Ok(BoxedHealthProbe::from_raw(c as *mut ())) }
     }
@@ -74,5 +74,21 @@ impl ProbeHttp {
 impl Probe for ProbeHttp {
     fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
         self.inner.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ffi_error_forwarded_for_invalid_http_url() {
+        let err = ProbeHttp::new("bad_http", "not a url", None).unwrap_err();
+        match err {
+            HamsError::FfiError(msg) => {
+                assert!(msg.contains("Invalid URL"), "Unexpected FFI error: {msg}");
+            }
+            other => panic!("Expected HamsError::FfiError, got {other:?}"),
+        }
     }
 }

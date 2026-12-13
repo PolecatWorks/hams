@@ -70,16 +70,15 @@ pub unsafe extern "C" fn probe_tcp_new(
     ffi_helpers::null_pointer_check!(addr);
 
     catch_panic!(
-        let name_str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-        let addr_str = unsafe { CStr::from_ptr(addr).to_str().unwrap() };
+        let name_str = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(HamsError::from)?;
+        let addr_str = unsafe { CStr::from_ptr(addr) }
+            .to_str()
+            .map_err(HamsError::from)?;
 
-        match TcpProbe::new(name_str, addr_str, timeout_ms) {
-            Ok(probe) => Ok(Box::into_raw(Box::new(probe))),
-            Err(e) => {
-                log::error!("Failed to create TcpProbe: {}", e);
-                Ok(std::ptr::null_mut())
-            }
-        }
+        let probe = TcpProbe::new(name_str, addr_str, timeout_ms)?;
+        Ok(Box::into_raw(Box::new(probe)))
     )
 }
 

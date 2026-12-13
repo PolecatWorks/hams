@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md)
+- **Related Specs**: [01-ffi-signature-and-memory-safety-spec.md](../specs/01-ffi-signature-and-memory-safety-spec.md), [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md](../specs/03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]
@@ -110,7 +110,7 @@ flowchart LR
 - **Key Trade-offs**:
   - *C-ABI boundary for all consumers (even Rust)*: Adds a thin serialization/boxing cost at boundary crossings, but guarantees a single battle-tested binary contract shared across Rust and non-Rust languages alike.
 - **Open Questions**:
-  - [ ] Should the thread-local last-error retrieval functions also be exported directly in the public C header so non-Rust consumers can read full diagnostic error strings?
+  - [x] Should the thread-local last-error retrieval functions also be exported directly in the public C header so non-Rust consumers can read full diagnostic error strings? *(Resolved in Spec 03.)*
   - [ ] Should future event hooks (e.g., configuration reload or readiness state-change notifications) follow the same user-data callback registration pattern as shutdown and metrics?
 
 ---

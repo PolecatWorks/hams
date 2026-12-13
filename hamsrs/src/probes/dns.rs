@@ -28,7 +28,9 @@ impl ProbeDnsInner {
 
         let c = unsafe { ffi::probe_dns_new(c_name.as_ptr(), c_host.as_ptr()) };
         if c.is_null() {
-            return Err(HamsError::Message("Failed to create Dns Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error(
+                "Failed to create Dns Probe",
+            ));
         }
         Ok(Self { c })
     }
@@ -36,7 +38,7 @@ impl ProbeDnsInner {
     fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
         let c = unsafe { ffi::probe_dns_boxed(self.c) };
         if c.is_null() {
-            return Err(HamsError::Message("Failed to box Dns Probe".to_string()));
+            return Err(crate::hamserror::last_ffi_error("Failed to box Dns Probe"));
         }
         unsafe { Ok(BoxedHealthProbe::from_raw(c as *mut ())) }
     }

@@ -55,6 +55,37 @@ pub unsafe extern "C" fn hams_version_free(ptr: *mut libc::c_char) {
     }
 }
 
+/// Return the byte length (including trailing NUL) of the last FFI error message
+/// on the calling thread, or `0` if no error is recorded.
+#[unsafe(no_mangle)]
+pub extern "C" fn hams_last_error_length() -> libc::c_int {
+    ffi_helpers::error_handling::last_error_length()
+}
+
+/// Copy the last FFI error message on the calling thread into `buffer` as UTF-8.
+///
+/// Returns the number of bytes written (including trailing NUL), `0` if no error
+/// is recorded, or `-1` if `buffer` is null or `length` is too small.
+///
+/// # Safety
+/// `buffer` must point to a writable buffer of at least `length` bytes (or be null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hams_last_error_message(
+    buffer: *mut libc::c_char,
+    length: libc::c_int,
+) -> libc::c_int {
+    if buffer.is_null() || length <= 0 {
+        return -1;
+    }
+    unsafe { ffi_helpers::error_handling::error_message_utf8(buffer, length) }
+}
+
+/// Clear the last FFI error message on the calling thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn hams_clear_last_error() {
+    ffi_helpers::error_handling::clear_last_error();
+}
+
 #[cfg_attr(doc, aquamarine::aquamarine)]
 ///
 /// Register logging for uservice
@@ -1446,5 +1477,69 @@ mod tests {
             .unwrap();
         assert!(ver.starts_with("hams:"));
         unsafe { hams_version_free(ver_ptr) };
+    }
+
+    #[test]
+    fn hams_last_error_c_api_roundtrip() {
+        hams_clear_last_error();
+        assert_eq!(hams_last_error_length(), 0);
+
+        let c_name = std::ffi::CString::new("err_test").unwrap();
+        let c_version = std::ffi::CString::new("0.1.0").unwrap();
+        let c_addr = std::ffi::CString::new("not_an_addr").unwrap();
+        let ptr = unsafe { hams_new(c_name.as_ptr(), c_version.as_ptr(), c_addr.as_ptr(), false) };
+        assert!(ptr.is_null());
+
+        let len = hams_last_error_length();
+        assert!(len > 1, "Expected non-empty last error length, got {len}");
+
+        // Null buffer and undersized buffer must return -1
+        assert_eq!(unsafe { hams_last_error_message(ptr::null_mut(), len) }, -1);
+        let mut tiny = [0i8; 1];
+        assert_eq!(unsafe { hams_last_error_message(tiny.as_mut_ptr(), 1) }, -1);
+
+        let mut buf = vec![0u8; len as usize];
+        let written =
+            unsafe { hams_last_error_message(buf.as_mut_ptr() as *mut libc::c_char, len) };
+        assert_eq!(written, len);
+        let msg = CStr::from_bytes_with_nul(&buf[..written as usize])
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            msg.contains("socket address"),
+            "Unexpected error message: {msg}"
+        );
+
+        hams_clear_last_error();
+        assert_eq!(hams_last_error_length(), 0);
+    }
+
+    #[test]
+    fn probe_http_new_invalid_url_sets_last_error() {
+        use crate::probe::http::probe_http_new;
+
+        hams_clear_last_error();
+        let c_name = std::ffi::CString::new("bad_http").unwrap();
+        let c_url = std::ffi::CString::new("not a url").unwrap();
+        let ptr = unsafe { probe_http_new(c_name.as_ptr(), c_url.as_ptr(), ptr::null(), 0) };
+        assert!(ptr.is_null());
+        assert!(hams_last_error_length() > 0);
+        let err = ffi_error_to_result().unwrap_err().to_string();
+        assert!(err.contains("Invalid URL"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn probe_tcp_new_invalid_addr_sets_last_error() {
+        use crate::probe::tcp::probe_tcp_new;
+
+        hams_clear_last_error();
+        let c_name = std::ffi::CString::new("bad_tcp").unwrap();
+        let c_addr = std::ffi::CString::new("not_a_host_or_port").unwrap();
+        let ptr = unsafe { probe_tcp_new(c_name.as_ptr(), c_addr.as_ptr(), 100) };
+        assert!(ptr.is_null());
+        assert!(hams_last_error_length() > 0);
+        let err = ffi_error_to_result().unwrap_err().to_string();
+        assert!(err.contains("Invalid address"), "Unexpected error: {err}");
     }
 }

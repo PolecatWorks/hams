@@ -112,6 +112,10 @@ unsafe extern "C" {
     pub fn hams_version() -> *mut libc::c_char;
     pub fn hams_version_free(ptr: *mut libc::c_char);
 
+    pub fn hams_last_error_length() -> libc::c_int;
+    pub fn hams_last_error_message(buffer: *mut libc::c_char, length: libc::c_int) -> libc::c_int;
+    pub fn hams_clear_last_error();
+
     pub fn probe_manual_new(name: *const libc::c_char, valid: bool) -> *mut ManualProbe;
     pub fn probe_manual_free(probe: *mut ManualProbe) -> i32;
     pub fn probe_manual_boxed(probe: *mut ManualProbe) -> *mut BoxedHealthProbe<'static>;
