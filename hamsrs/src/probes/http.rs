@@ -1,8 +1,5 @@
-use super::Probe;
-use crate::{
-    ffi::{self, ffitraits::BoxedHealthProbe},
-    hamserror::HamsError,
-};
+use super::{BoxedProbe, Probe};
+use crate::{ffi, hamserror::HamsError};
 use log::info;
 use std::sync::Arc;
 
@@ -41,16 +38,13 @@ impl ProbeHttpInner {
         Ok(Self { c })
     }
 
-    fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         let c = unsafe { ffi::probe_http_boxed(self.c) };
-        if c.is_null() {
-            return Err(crate::hamserror::last_ffi_error("Failed to box Http Probe"));
-        }
-        unsafe { Ok(BoxedHealthProbe::from_raw(c as *mut ())) }
+        unsafe { BoxedProbe::from_raw(c) }
     }
 }
 
-/// A probe that makes an HTTP HEAD request to a URL and checks the response status code.
+/// A probe that makes an async HTTP GET request to a URL and checks the response status code.
 #[derive(Clone, Debug)]
 pub struct ProbeHttp {
     pub inner: Arc<ProbeHttpInner>,
@@ -63,7 +57,7 @@ impl ProbeHttp {
     ///
     /// * `name` - The name of the probe
     /// * `url` - The URL to check
-    /// * `codes` - Optional list of allowed HTTP status codes. If `None` or empty, default codes (200-299) are used.
+    /// * `codes` - Optional list of allowed HTTP status codes. If `None` or empty, defaults to `200 OK`.
     pub fn new(name: &str, url: &str, codes: Option<&[u16]>) -> Result<Self, HamsError> {
         Ok(Self {
             inner: Arc::new(ProbeHttpInner::new(name, url, codes)?),
@@ -72,7 +66,7 @@ impl ProbeHttp {
 }
 
 impl Probe for ProbeHttp {
-    fn boxed(&self) -> Result<BoxedHealthProbe<'static>, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         self.inner.boxed()
     }
 }

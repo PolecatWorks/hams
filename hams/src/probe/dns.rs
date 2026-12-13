@@ -1,56 +1,56 @@
-use libc::{c_char, c_int, time_t};
-use std::ffi::{CStr, CString};
-use std::net::ToSocketAddrs;
+//! Asynchronous DNS resolution probe.
 
-use super::{BoxedHealthProbe, HealthProbe};
+use async_trait::async_trait;
+use ffi_helpers::catch_panic;
+use libc::c_char;
+use log::info;
+use std::ffi::CStr;
+use std::time::SystemTime;
+
+use super::{AsyncHealthProbe, BoxedHealthProbe};
 use crate::error::HamsError;
 
+/// Probe that verifies DNS resolution of a target hostname via Tokio's async resolver.
 #[derive(Debug, Clone)]
 pub struct DnsProbe {
     name: String,
-    c_name: CString,
     host: String,
 }
 
 impl DnsProbe {
+    /// Construct a new [`DnsProbe`] for the given probe name and hostname.
     pub fn new<S: Into<String>>(name: S, host: &str) -> Result<Self, HamsError> {
-        let name_str = name.into();
-        let c_name = CString::new(name_str.clone()).map_err(|e| HamsError::NulError(e))?;
-
         Ok(Self {
-            name: name_str,
-            c_name,
+            name: name.into(),
             host: host.to_string(),
         })
     }
+
+    /// Return the probe name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
-impl HealthProbe for DnsProbe {
-    fn name(&self) -> *const c_char {
-        self.c_name.as_ptr()
+#[async_trait]
+impl AsyncHealthProbe for DnsProbe {
+    fn name(&self) -> &str {
+        &self.name
     }
 
-    fn check(&self, _time: time_t) -> c_int {
-        // Simple check: does it resolve?
-        // We append port 80 because ToSocketAddrs expects host:port
+    async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
         let addr_str = format!("{}:80", self.host);
-        match addr_str.to_socket_addrs() {
-            Ok(mut iter) => {
-                if iter.next().is_some() {
-                    1
-                } else {
-                    0
-                }
-            }
-            Err(_) => 0,
+        match tokio::net::lookup_host(addr_str).await {
+            Ok(mut iter) => Ok(iter.next().is_some()),
+            Err(_) => Ok(false),
         }
     }
 }
 
-// FFI Exports
-use ffi_helpers::catch_panic;
-use log::info;
-
+/// Create a new [`DnsProbe`] over the C-API.
+///
+/// # Safety
+/// `name` and `host` must be non-null NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_dns_new(name: *const c_char, host: *const c_char) -> *mut DnsProbe {
     ffi_helpers::null_pointer_check!(name);
@@ -69,23 +69,42 @@ pub unsafe extern "C" fn probe_dns_new(name: *const c_char, host: *const c_char)
     )
 }
 
+/// Free a [`DnsProbe`] previously returned by [`probe_dns_new`].
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer allocated by [`probe_dns_new`] and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn probe_dns_free(ptr: *mut DnsProbe) -> i32 {
     ffi_helpers::null_pointer_check!(ptr);
     catch_panic!(
         let probe = unsafe { Box::from_raw(ptr) };
-        info!("Releasing DnsProbe: {}", unsafe { CStr::from_ptr(probe.name()) }.to_string_lossy());
+        info!("Releasing DnsProbe: {}", probe.name());
         drop(probe);
         Ok(1)
     )
 }
 
+/// Box a cloned [`DnsProbe`] handle into an opaque [`BoxedHealthProbe`] pointer.
+///
+/// # Safety
+/// `ptr` must be a valid pointer allocated by [`probe_dns_new`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn probe_dns_boxed(ptr: *mut DnsProbe) -> *mut BoxedHealthProbe<'static> {
+pub unsafe extern "C" fn probe_dns_boxed(ptr: *mut DnsProbe) -> *mut BoxedHealthProbe {
     ffi_helpers::null_pointer_check!(ptr);
     catch_panic!(
         let probe = unsafe { (*ptr).clone() };
-        let boxed_probe = BoxedHealthProbe::new(probe);
-        Ok(boxed_probe.into_raw() as *mut BoxedHealthProbe<'static>)
+        Ok(BoxedHealthProbe::new(probe).into_raw())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_dns_probe_localhost() {
+        let probe = DnsProbe::new("dns_local", "localhost").unwrap();
+        assert_eq!(probe.name(), "dns_local");
+        assert!(probe.check(SystemTime::now()).await.unwrap());
+    }
 }

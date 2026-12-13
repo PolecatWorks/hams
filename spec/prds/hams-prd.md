@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [06-graceful-drain-and-synchronous-bind-spec.md](../specs/06-graceful-drain-and-synchronous-bind-spec.md)
+- **Related Specs**: [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md), [06-graceful-drain-and-synchronous-bind-spec.md](../specs/06-graceful-drain-and-synchronous-bind-spec.md), [07-probe-architecture-and-custom-probe-capi-spec.md](../specs/07-probe-architecture-and-custom-probe-capi-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]

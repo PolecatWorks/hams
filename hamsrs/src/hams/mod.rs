@@ -10,7 +10,7 @@ use log::{error, info};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ffi::{self, ffitraits::BoxedHealthProbe},
+    ffi,
     hamserror::{FFIEnum, HamsError, last_ffi_error},
     probes::Probe,
 };
@@ -62,17 +62,9 @@ impl Hams {
         let c_name = CString::new(config.name.clone())?;
         let c_version = CString::new(config.version.clone())?;
         let c_address = CString::new(config.address.to_string())?;
-        let c_logging = config.logging;
 
         // SAFETY: The C strings are created from Rust strings and are valid for the duration of the call.
-        let c = unsafe {
-            ffi::hams_new(
-                c_name.as_ptr(),
-                c_version.as_ptr(),
-                c_address.as_ptr(),
-                c_logging,
-            )
-        };
+        let c = unsafe { ffi::hams_new(c_name.as_ptr(), c_version.as_ptr(), c_address.as_ptr()) };
         if c.is_null() {
             return Err(last_ffi_error("Failed to create Hams object"));
         }
@@ -301,8 +293,7 @@ impl Hams {
     /// hams.alive_insert(probe);
     /// ```
     pub fn alive_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?)
-            as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+        let probe_c = probe.boxed()?.into_raw();
 
         // SAFETY: `self.c` is a valid pointer. `probe_c` is transferred to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
@@ -314,26 +305,19 @@ impl Hams {
         Ok(())
     }
 
-    pub fn alive_remove<T: Probe + Clone>(&self, probe: &T) -> Result<(), HamsError> {
-        // get a boxed version of the probe (via cloning inside boxed)
-        let b_probe = probe.boxed()?;
-        // probe_c is a reference to b_probe (with ownership)
-        let probe_c =
-            BoxedHealthProbe::into_raw(b_probe) as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+    pub fn alive_remove<T: Probe>(&self, probe: &T) -> Result<(), HamsError> {
+        let probe_c = probe.boxed()?.into_raw();
 
-        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
+        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe { ffi::hams_alive_remove(self.c, probe_c) };
         if retval != FFIEnum::Success as i32 {
             return Err(last_ffi_error("Failed to remove probe from alive checks"));
         }
-        // b_probe is dropped here
         Ok(())
     }
 
-    /// Insert a probe into the alive checks
-    ///
-    /// This will insert a probe into the alive checks
+    /// Insert a probe into the ready checks
     ///
     /// # Examples
     ///
@@ -344,16 +328,15 @@ impl Hams {
     ///
     /// let ct = CancellationToken::new();
     /// let config = HamsConfigBuilder::default().build().unwrap();
-    /// let mut hams = Hams::new(ct, &config).unwrap();
+    /// let hams = Hams::new(ct, &config).unwrap();
     ///
     /// let probe = ProbeManual::new("ready-probe", true).unwrap();
     /// hams.ready_insert(probe);
     /// ```
     pub fn ready_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?)
-            as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+        let probe_c = probe.boxed()?.into_raw();
 
-        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
+        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe { ffi::hams_ready_insert(self.c, probe_c) };
 
@@ -365,9 +348,9 @@ impl Hams {
     }
 
     pub fn ready_remove(&self, probe: &dyn crate::probes::Probe) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?) as *mut ffi::BProbe;
+        let probe_c = probe.boxed()?.into_raw();
 
-        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
+        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe { ffi::hams_ready_remove(self.c, probe_c) };
 
@@ -378,8 +361,6 @@ impl Hams {
     }
 
     /// Insert a task into the startup tasks
-    ///
-    /// This will insert a task into the startup tasks
     pub fn startup_task_insert<T: Probe>(
         &self,
         probe: T,
@@ -387,8 +368,7 @@ impl Hams {
         sleep_ms: u64,
         timeout_ms: u64,
     ) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?)
-            as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+        let probe_c = probe.boxed()?.into_raw();
 
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe {
@@ -402,8 +382,6 @@ impl Hams {
     }
 
     /// Insert a task into the shutdown tasks
-    ///
-    /// This will insert a task into the shutdown tasks
     pub fn shutdown_task_insert<T: Probe>(
         &self,
         probe: T,
@@ -411,8 +389,7 @@ impl Hams {
         sleep_ms: u64,
         timeout_ms: u64,
     ) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?)
-            as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+        let probe_c = probe.boxed()?.into_raw();
 
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe {
@@ -427,8 +404,6 @@ impl Hams {
 
     /// Insert a probe into the startup checks
     ///
-    /// This will insert a probe into the startup checks
-    ///
     /// # Examples
     ///
     /// ```
@@ -438,16 +413,15 @@ impl Hams {
     ///
     /// let ct = CancellationToken::new();
     /// let config = HamsConfigBuilder::default().build().unwrap();
-    /// let mut hams = Hams::new(ct, &config).unwrap();
+    /// let hams = Hams::new(ct, &config).unwrap();
     ///
     /// let probe = ProbeManual::new("startup-probe", true).unwrap();
     /// hams.startup_insert(probe);
     /// ```
     pub fn startup_insert<T: Probe>(&self, probe: T) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?)
-            as *mut ffi::ffitraits::BoxedHealthProbe<'static>;
+        let probe_c = probe.boxed()?.into_raw();
 
-        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
+        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe { ffi::hams_startup_insert(self.c, probe_c) };
 
@@ -459,9 +433,9 @@ impl Hams {
     }
 
     pub fn startup_remove(&self, probe: &dyn crate::probes::Probe) -> Result<(), HamsError> {
-        let probe_c = BoxedHealthProbe::into_raw(probe.boxed()?) as *mut ffi::BProbe;
+        let probe_c = probe.boxed()?.into_raw();
 
-        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI.
+        // SAFETY: `self.c` is a valid pointer. `probe_c` is passed to FFI which takes ownership.
         unsafe { ffi::hams_clear_last_error() };
         let retval = unsafe { ffi::hams_startup_remove(self.c, probe_c) };
 
@@ -662,7 +636,6 @@ mod tests {
             address: format!("127.0.0.1:{port}").parse().unwrap(),
             name: "prom_closure_test".to_string(),
             version: "0.1.0".to_string(),
-            logging: false,
         };
         let hams = Hams::new(CancellationToken::new(), &config).unwrap();
 
@@ -758,7 +731,6 @@ mod tests {
             address: format!("127.0.0.1:{port}").parse().unwrap(),
             name: "prom_safety_test".to_string(),
             version: "0.1.0".to_string(),
-            logging: false,
         };
         let hams = Hams::new(CancellationToken::new(), &config).unwrap();
         hams.start().unwrap();
@@ -807,7 +779,6 @@ mod tests {
             address: "127.0.0.1:0".parse().unwrap(),
             name: "hamsrs_drain_test".to_string(),
             version: "0.1.0".to_string(),
-            logging: false,
         };
         let hams = Hams::new(ct.clone(), &config).unwrap();
 
@@ -857,7 +828,6 @@ mod tests {
             address: blocker.local_addr().unwrap(),
             name: "hamsrs_bind_fail".to_string(),
             version: "0.1.0".to_string(),
-            logging: false,
         };
         let hams_fail = Hams::new(CancellationToken::new(), &occupied_cfg).unwrap();
         let err = hams_fail

@@ -10,6 +10,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -39,13 +40,13 @@ class HelloTest {
         assertEquals(kotlinVersion, javaVersion)
 
         // 2. FFI last-error forwarding on invalid address
-        val invalidHams = hamsLib.hams_new("bad-addr", "0.1.0", "not-a-valid-address", false)
+        val invalidHams = hamsLib.hams_new("bad-addr", "0.1.0", "not-a-valid-address")
         assertNull(invalidHams)
         val lastErr = hamsLib.readLastError()
         assertTrue(lastErr.isNotBlank(), "expected non-empty FFI last error after invalid hams_new")
 
-        // 3. Full lifecycle + ephemeral :0 bind + probes + Prometheus + graceful drain
-        val hams = hamsLib.hams_new("sample-kotlin-test", "0.1.0", "127.0.0.1:0", true)
+        // 3. Full lifecycle + ephemeral :0 bind + probes + custom probe + Prometheus + graceful drain
+        val hams = hamsLib.hams_new("sample-kotlin-test", "0.1.0", "127.0.0.1:0")
         assertNotNull(hams, "hams_new failed: ${hamsLib.readLastError()}")
         assertEquals(0, hamsLib.hams_bound_port(hams))
         assertEquals(0, hamsLib.hams_is_draining(hams))
@@ -66,8 +67,21 @@ class HelloTest {
             }
         }
 
+        // Keep JNA callback references pinned strongly until after hams_free completes.
+        val customHealthy = AtomicBoolean(true)
+        val customFreeCount = AtomicInteger(0)
+        val customStatePeer = Native.malloc(4L)
+        val customCheckCb = CustomCheckCallback { _ -> if (customHealthy.get()) 1 else 0 }
+        val customFreeCb = CustomFreeCallback { ptr ->
+            if (ptr != null) {
+                Native.free(Pointer.nativeValue(ptr))
+                customFreeCount.incrementAndGet()
+            }
+        }
+
         val manual = hamsLib.probe_manual_new("kotlin_manual", false)
         val kick = hamsLib.probe_kick_new("kotlin_kick", 5_000L)
+        var custom: Pointer? = null
         var started = false
         var prometheusRegistered = false
 
@@ -87,6 +101,14 @@ class HelloTest {
             assertEquals(1, hamsLib.hams_startup_insert(hams, hamsLib.probe_manual_boxed(manual)))
             assertEquals(1, hamsLib.hams_alive_insert(hams, hamsLib.probe_kick_boxed(kick)))
             assertEquals(1, hamsLib.probe_kick_kick(kick))
+
+            custom = hamsLib.probe_custom_new("kotlin_custom", customCheckCb, customFreeCb, Pointer(customStatePeer))
+            assertNotNull(custom, "probe_custom_new failed: ${hamsLib.readLastError()}")
+            assertEquals(1, hamsLib.hams_alive_insert(hams, hamsLib.probe_custom_boxed(custom)))
+            // Free concrete handle early; HaMS retains shared Arc so destructor must wait for hams_free.
+            assertEquals(1, hamsLib.probe_custom_free(custom))
+            custom = null
+            assertEquals(0, customFreeCount.get())
 
             assertEquals(1, hamsLib.hams_start(hams))
             started = true
@@ -126,6 +148,12 @@ class HelloTest {
             assertEquals(1, hamsLib.probe_kick_kick(kick))
             assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
 
+            // Custom Kotlin callback probe toggles /hams/alive 200 -> 503 -> 200
+            customHealthy.set(false)
+            assertEquals(503, httpGet(http, "$baseUrl/hams/alive").statusCode())
+            customHealthy.set(true)
+            assertEquals(200, httpGet(http, "$baseUrl/hams/alive").statusCode())
+
             // Kubernetes preStop (/hams/shutdown) enters Draining: /hams/ready -> 503, /hams/alive -> 200
             assertEquals(200, httpGet(http, "$baseUrl/hams/shutdown").statusCode())
             assertEquals(1, hamsLib.hams_is_draining(hams))
@@ -140,6 +168,9 @@ class HelloTest {
             if (prometheusRegistered) {
                 assertEquals(1, hamsLib.hams_deregister_prometheus(hams))
             }
+            if (custom != null) {
+                assertEquals(1, hamsLib.probe_custom_free(custom))
+            }
             if (kick != null) {
                 assertEquals(1, hamsLib.probe_kick_free(kick))
             }
@@ -148,6 +179,11 @@ class HelloTest {
             }
             assertEquals(1, hamsLib.hams_free(hams))
         }
+
+        // Single invocation of custom state destructor occurred once hams_free dropped final Arc
+        assertEquals(1, customFreeCount.get())
+        // Keep JNA callback objects reachable across the assertion
+        assertTrue(customCheckCb.toString().isNotEmpty() && customFreeCb.toString().isNotEmpty())
 
         // Verify ffi-log2 forwarded logs from both JVM main thread and Rust Tokio background thread
         assertTrue(

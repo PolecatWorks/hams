@@ -12,7 +12,7 @@ export const handler = async (_argv: Arguments<Options>): Promise<void> => {
     initLogger();
     console.log(`libhams version: ${hamsVersion()}`);
 
-    const hams = new Hams('sample-ts', '0.1.0', '127.0.0.1:0', true);
+    const hams = new Hams('sample-ts', '0.1.0', '127.0.0.1:0');
     const manual = new ManualProbe('ts_manual', false);
     const kick = new KickProbe('ts_kick', 5000);
 

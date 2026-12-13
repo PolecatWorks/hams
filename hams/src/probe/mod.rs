@@ -1,17 +1,14 @@
 use crate::error::HamsError;
 use async_trait::async_trait;
-use ffitraits::{BoxedHealthProbe, HealthProbe};
 use serde::Serialize;
-use std::ffi::CString;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-pub(crate) mod ffitraits;
-
-pub mod async_http;
+/// This module contains the custom host-callback probe
+pub mod custom;
 /// This module contains the dns probe
 pub mod dns;
 /// This module contains the http probe
@@ -20,6 +17,7 @@ pub mod http;
 pub mod kick;
 /// This module contains the manual probe
 pub mod manual;
+/// This module contains the tcp probe
 pub mod tcp;
 
 /// Detail structure for replies from ready and alive for a single probe
@@ -43,156 +41,65 @@ impl Display for HealthProbeResult {
     }
 }
 
+/// Asynchronous health probe trait implemented by all built-in and custom probes.
 #[async_trait]
 pub trait AsyncHealthProbe: Debug + Sync + Send {
-    // pub(crate) trait AsyncHealthProbe: Debug + Sync + Send + Eq + Hash {
-    fn name(&self) -> Result<String, HamsError>;
+    /// Unique name of the probe within a health check tier.
+    fn name(&self) -> &str;
 
+    /// Evaluate probe health asynchronously.
     async fn check(&self, time: SystemTime) -> Result<bool, HamsError>;
 }
 
-impl Hash for dyn AsyncHealthProbe {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name().unwrap().hash(state);
-    }
+/// Opaque FFI handle wrapping a shared, type-erased [`AsyncHealthProbe`].
+#[derive(Debug, Clone)]
+pub struct BoxedHealthProbe {
+    inner: Arc<dyn AsyncHealthProbe>,
 }
 
-impl PartialEq for dyn AsyncHealthProbe {
-    fn eq(&self, other: &Self) -> bool {
-        self.name().unwrap() == other.name().unwrap()
-    }
-}
-
-impl Eq for dyn AsyncHealthProbe {}
-
-/// HealthProbe is a an AsyncHealthProbe that can be converted to a Box<dyn AsyncHealthProbe> so that it
-/// is compatible with the async health that is required for some HealthChecks (network based)
-/// This stuct includes a BoxedHealthProbe for the FFI probe
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct FFIProbe {
-    probe: std::sync::Arc<BoxedHealthProbe<'static>>,
-}
-
-impl<T> From<T> for FFIProbe
-where
-    T: HealthProbe + 'static,
-{
-    fn from(probe: T) -> Self {
-        FFIProbe {
-            probe: std::sync::Arc::new(BoxedHealthProbe::new(probe)),
+impl BoxedHealthProbe {
+    /// Wrap a concrete [`AsyncHealthProbe`] into an opaque FFI handle.
+    pub fn new<P: AsyncHealthProbe + 'static>(probe: P) -> Self {
+        Self {
+            inner: Arc::new(probe),
         }
     }
-}
 
-#[async_trait]
-impl AsyncHealthProbe for FFIProbe {
-    fn name(&self) -> Result<String, HamsError> {
-        Ok(unsafe { std::ffi::CStr::from_ptr(self.probe.name()) }
-            .to_str()?
-            .to_string())
+    /// Construct a [`BoxedHealthProbe`] from an existing [`Arc`] handle.
+    pub fn from_arc(inner: Arc<dyn AsyncHealthProbe>) -> Self {
+        Self { inner }
     }
 
-    async fn check(&self, time: SystemTime) -> Result<bool, HamsError> {
-        let epoch_secs = time
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_secs()
-            .try_into()?;
-
-        let probe = self.probe.clone();
-        let check_reply = tokio::task::spawn_blocking(move || probe.check(epoch_secs))
-            .await
-            .map_err(|e| HamsError::JoinError(e.into()))?;
-
-        match check_reply {
-            1 => Ok(true),
-            0 => Ok(false),
-            error_value => Err(HamsError::Message(
-                "Error in check probe got value: ".to_string() + &error_value.to_string(),
-            )),
-        }
+    /// Consume this handle and return its underlying shared [`Arc`] probe.
+    pub fn into_arc(self) -> Arc<dyn AsyncHealthProbe> {
+        self.inner
     }
-}
 
-// impl<T> From<T> for Box<dyn AsyncHealthProbe>
-// where
-//     T: HealthProbe + 'static,
-// {
-//     fn from(value: T) -> Self {
-//         Box::new(FFIProbe::from(value))
-//     }
-// }
-
-impl<T> From<T> for Box<dyn AsyncHealthProbe>
-where
-    T: AsyncHealthProbe + 'static,
-{
-    fn from(value: T) -> Self {
-        Box::new(value) as Box<dyn AsyncHealthProbe>
+    /// Return the probe's unique name.
+    pub fn name(&self) -> &str {
+        self.inner.name()
     }
-}
 
-// impl From<BoxedHealthProbe<'static>> for FFIProbe {
-//     fn from(probe: BoxedHealthProbe<'static>) -> Self {
-//         FFIProbe { probe }
-//     }
-// }
-
-// impl From<Box<dyn HealthProbe>> for Box<dyn AsyncHealthProbe> {
-//     fn from(probe: Box< dyn HealthProbe>) -> Self {
-//         let bx = BoxedHealthProbe::new(*probe);
-//         Box::new(FFIProbe::from(probe))
-//     }
-// }
-
-// #[thin_trait_object(
-//     vtable(
-//         // name of the vtable struct
-//         #[repr(C)]
-//         #[derive(PartialEq)]
-//         pub HealthProbeVTable
-//     )
-// )]
-
-// impl BoxedHealthProbe {
-//     /// Create a new BoxedHealthProbe from a HealthProbe
-//     pub fn boxme(probe: &impl HealthProbe + 'static) -> Self {
-//         BoxedHealthProbe::new(probe.clone())
-//     }
-// }
-
-impl<'a> Hash for BoxedHealthProbe<'a> {
-    // NOTE: Use a unique identifier to distinguish probes. NOT the probe address.
-    // Reference here: https://stackoverflow.com/questions/72148631/how-can-i-hash-by-a-raw-pointer
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let n = unsafe { std::ffi::CStr::from_ptr(self.name()) };
-        n.hash(state);
+    /// Convert this handle into a heap-allocated raw pointer for C-API transfer.
+    pub fn into_raw(self) -> *mut Self {
+        Box::into_raw(Box::new(self))
     }
-}
 
-impl<'a> PartialEq for BoxedHealthProbe<'a> {
-    fn eq(&self, other: &Self) -> bool {
-        let n1 = unsafe { std::ffi::CStr::from_ptr(self.name()) };
-        let n2 = unsafe { std::ffi::CStr::from_ptr(other.name()) };
-        n1 == n2
-    }
-}
-
-impl<'a> Eq for BoxedHealthProbe<'a> {}
-
-impl fmt::Debug for BoxedHealthProbe<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BoxedHealthProbe")
+    /// Reconstruct a [`BoxedHealthProbe`] from a raw pointer previously returned by
+    /// [`BoxedHealthProbe::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must be non-null, properly aligned, and exclusively owned by the caller.
+    pub unsafe fn from_raw(ptr: *mut Self) -> Self {
+        unsafe { *Box::from_raw(ptr) }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use libc::{c_int, time_t};
-    use std::ffi::c_char;
-
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq, Hash)]
+    #[derive(Debug)]
     struct AsyncProbe0 {
         name: String,
         check: bool,
@@ -200,8 +107,8 @@ mod tests {
 
     #[async_trait]
     impl AsyncHealthProbe for AsyncProbe0 {
-        fn name(&self) -> Result<String, HamsError> {
-            Ok(self.name.clone())
+        fn name(&self) -> &str {
+            &self.name
         }
 
         async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
@@ -209,7 +116,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Hash, PartialEq, Eq)]
+    #[derive(Debug)]
     struct AsyncProbe1 {
         name: String,
         check: bool,
@@ -217,8 +124,8 @@ mod tests {
 
     #[async_trait]
     impl AsyncHealthProbe for AsyncProbe1 {
-        fn name(&self) -> Result<String, HamsError> {
-            Ok(self.name.clone())
+        fn name(&self) -> &str {
+            &self.name
         }
 
         async fn check(&self, _time: SystemTime) -> Result<bool, HamsError> {
@@ -226,10 +133,14 @@ mod tests {
         }
     }
 
-    // Re-use FFIProbe definition from super instead of redefining it incorrectly (without Arc)
-    use super::FFIProbe;
+    fn assert_send_sync<T: Send + Sync>() {}
 
-    /// Confirm check and name work for AsyncHealthProbe
+    #[test]
+    fn boxed_health_probe_is_send_sync() {
+        assert_send_sync::<BoxedHealthProbe>();
+        assert_send_sync::<Arc<dyn AsyncHealthProbe>>();
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_async_health_probe() {
@@ -237,11 +148,10 @@ mod tests {
             name: "test".to_string(),
             check: true,
         };
-        assert_eq!(probe.name().unwrap(), "test");
+        assert_eq!(probe.name(), "test");
         assert!(probe.check(SystemTime::now()).await.unwrap());
     }
 
-    /// Create a vec of AsyncHealthProbe and run check on each
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_async_health_probe_vec() {
@@ -253,20 +163,14 @@ mod tests {
             name: "test1".to_string(),
             check: false,
         };
-        let probe2 = FFIProbe::from(Probe0 {
-            name: "test2".to_string(),
-            c_name: CString::new("test2").unwrap(),
-            check: true,
-        });
 
-        let probes: Vec<Box<dyn AsyncHealthProbe>> =
-            vec![Box::new(probe0), Box::new(probe1), Box::new(probe2)];
+        let probes: Vec<Arc<dyn AsyncHealthProbe>> = vec![Arc::new(probe0), Arc::new(probe1)];
         let mut results = Vec::new();
 
         for probe in probes {
             results.push(probe.check(SystemTime::now()).await.unwrap());
         }
-        assert_eq!(results, vec![true, false, true]);
+        assert_eq!(results, vec![true, false]);
     }
 
     #[test]
@@ -279,83 +183,22 @@ mod tests {
         assert!(hpr.valid);
     }
 
-    #[derive(Clone)]
-    struct Probe0 {
-        name: String,
-        c_name: CString,
-        check: bool,
-    }
-
-    impl HealthProbe for Probe0 {
-        #[doc = " Name of the probe"]
-        fn name(&self) -> *const c_char {
-            self.c_name.as_ptr()
-        }
-
-        fn check(&self, _time: time_t) -> c_int {
-            self.check as c_int
-        }
-    }
-
-    #[test]
-    fn health_probe_to_from_boxed() {
-        let probe = Probe0 {
-            name: "test".to_string(),
-            c_name: CString::new("test").unwrap(),
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_boxed_health_probe_roundtrip() {
+        let probe = AsyncProbe0 {
+            name: "boxed_test".to_string(),
             check: true,
         };
 
-        let boxed = BoxedHealthProbe::new(probe.clone());
+        let raw = BoxedHealthProbe::new(probe).into_raw();
+        assert!(!raw.is_null());
 
-        assert_eq!(
-            unsafe { std::ffi::CStr::from_ptr(boxed.name()) }
-                .to_str()
-                .unwrap(),
-            "test"
-        );
-    }
+        let boxed = unsafe { BoxedHealthProbe::from_raw(raw) };
+        assert_eq!(boxed.name(), "boxed_test");
 
-    #[test]
-    fn test_health_probe() {
-        let probe = Probe0 {
-            name: "test".to_string(),
-            c_name: CString::new("test").unwrap(),
-            check: true,
-        };
-        // info!("Releasing kick probe: {}", CString::from_raw(probe.name()).into_string().unwrap());
-        assert_eq!(
-            unsafe { std::ffi::CStr::from_ptr(probe.name()) }
-                .to_str()
-                .unwrap(),
-            "test"
-        );
-        let time_now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .try_into()
-            .unwrap();
-        assert!(probe.check(time_now) == 1);
-    }
-
-    #[test]
-    fn test_health_probe_hashset() {
-        let probe0 = BoxedHealthProbe::new(Probe0 {
-            name: "test".to_string(),
-            c_name: CString::new("test").unwrap(),
-            check: true,
-        });
-        let probe1 = BoxedHealthProbe::new(Probe0 {
-            name: "test".to_string(),
-            c_name: CString::new("test").unwrap(),
-            check: true,
-        });
-        let mut set = std::collections::HashSet::new();
-        set.insert(probe0);
-        assert!(set.contains(&probe1));
-
-        set.insert(probe1);
-
-        assert_eq!(set.len(), 1);
+        let arc = boxed.into_arc();
+        assert_eq!(arc.name(), "boxed_test");
+        assert!(arc.check(SystemTime::now()).await.unwrap());
     }
 }

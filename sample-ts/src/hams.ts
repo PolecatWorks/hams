@@ -50,6 +50,8 @@ const ExternCRecord = koffi.struct('ExternCRecord', {
 const EnabledCb = koffi.proto('bool EnabledCb(ExternCMetadata)');
 const LogCb = koffi.proto('void LogCb(const ExternCRecord *)');
 const FlushCb = koffi.proto('void FlushCb(void)');
+const CustomCheckCb = koffi.proto('int32_t CustomCheckCb(const void *)');
+const CustomFreeCb = koffi.proto('void CustomFreeCb(void *)');
 
 const LogParam = koffi.struct('LogParam', {
     enabled: koffi.pointer(EnabledCb),
@@ -74,7 +76,7 @@ const raw = {
     hams_last_error_message: lib.func('int hams_last_error_message(uint8_t *, int)'),
     hams_clear_last_error: lib.func('void hams_clear_last_error(void)'),
     hams_logger_init: lib.func('int32_t hams_logger_init(LogParam)'),
-    hams_new: lib.func('void * hams_new(const char *, const char *, const char *, bool)'),
+    hams_new: lib.func('void * hams_new(const char *, const char *, const char *)'),
     hams_free: lib.func('int32_t hams_free(void *)'),
     hams_start: lib.func('int32_t hams_start(void *)'),
     hams_drain: lib.func('int32_t hams_drain(void *)'),
@@ -95,6 +97,9 @@ const raw = {
     probe_kick_free: lib.func('int32_t probe_kick_free(void *)'),
     probe_kick_boxed: lib.func('void * probe_kick_boxed(void *)'),
     probe_kick_kick: lib.func('int32_t probe_kick_kick(void *)'),
+    probe_custom_new: lib.func('void * probe_custom_new(const char *, CustomCheckCb *, CustomFreeCb *, void *)'),
+    probe_custom_free: lib.func('int32_t probe_custom_free(void *)'),
+    probe_custom_boxed: lib.func('void * probe_custom_boxed(void *)'),
     probe_free: lib.func('int32_t probe_free(void *)'),
 };
 
@@ -286,12 +291,68 @@ export class KickProbe {
     }
 }
 
+export class CustomProbe {
+    private ptr: unknown;
+    private checkCbPtr: ReturnType<typeof koffi.register> | null;
+
+    constructor(name: string, checkFn: () => boolean) {
+        const checkCbPtr = koffi.register(
+            (_state: unknown) => (checkFn() ? 1 : 0),
+            koffi.pointer(CustomCheckCb),
+        );
+        const ptr = raw.probe_custom_new(name, checkCbPtr, null, null);
+        if (!ptr) {
+            koffi.unregister(checkCbPtr);
+            this.checkCbPtr = null;
+            throw new Error(`probe_custom_new failed: ${readLastError()}`);
+        }
+        this.checkCbPtr = checkCbPtr;
+        this.ptr = ptr;
+    }
+
+    boxed(): unknown {
+        const boxed = raw.probe_custom_boxed(this.ptr);
+        if (!boxed) {
+            throw new Error(`probe_custom_boxed failed: ${readLastError()}`);
+        }
+        return boxed;
+    }
+
+    /**
+     * Free the native CustomProbe handle while keeping the JS callback pinned until `hams.free()` finishes.
+     */
+    freeHandle(): void {
+        if (!this.ptr) {
+            return;
+        }
+        const rc: number = raw.probe_custom_free(this.ptr);
+        this.ptr = null;
+        if (rc !== 1) {
+            throw new Error(`probe_custom_free failed: ${readLastError()}`);
+        }
+    }
+
+    /**
+     * Release any remaining native handle and unregister the JS callback (call after `hams.free()`).
+     */
+    free(): void {
+        try {
+            this.freeHandle();
+        } finally {
+            if (this.checkCbPtr) {
+                koffi.unregister(this.checkCbPtr);
+                this.checkCbPtr = null;
+            }
+        }
+    }
+}
+
 export class Hams {
     private ptr: unknown;
     private started = false;
 
-    constructor(name: string, version: string, address: string, logging: boolean) {
-        const ptr = raw.hams_new(name, version, address, logging);
+    constructor(name: string, version: string, address: string) {
+        const ptr = raw.hams_new(name, version, address);
         if (!ptr) {
             throw new Error(`hams_new failed: ${readLastError()}`);
         }

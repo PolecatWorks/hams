@@ -6,15 +6,13 @@ use std::net::SocketAddr;
 #[serde(default)]
 #[builder(default)]
 pub struct HamsConfig {
-    /// Hostname to start the webservice on
-    /// This allows chainging to localhost for dev and 0.0.0.0 or specific address for deployment
+    /// Socket address to start the operational webservice on
+    /// This allows changing to localhost for dev and 0.0.0.0 or a specific address for deployment
     pub address: SocketAddr,
     /// Name for the service
     pub name: String,
-    /// Name for the service
+    /// Version for the service
     pub version: String,
-    /// enables logging for HaMS API
-    pub logging: bool,
 }
 
 impl Default for HamsConfig {
@@ -23,7 +21,6 @@ impl Default for HamsConfig {
             address: "0.0.0.0:8079".parse().unwrap(),
             name: "NO_NAME".to_string(),
             version: "0.0.0".to_string(),
-            logging: false,
         }
     }
 }

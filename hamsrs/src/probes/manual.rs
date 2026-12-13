@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
-use crate::{ffi::ffitraits::BoxedHealthProbe, hamserror::HamsError};
+use crate::ffi;
+use crate::hamserror::HamsError;
 use log::info;
 
-use crate::ffi;
-
-use super::Probe;
+use super::{BoxedProbe, Probe};
 
 /// Inner struct for the Manual Probe to manage lifecycle against the FFI
-
 #[derive(Debug)]
 pub struct ProbeManualInner {
     pub c: *mut ffi::ManualProbe,
@@ -18,7 +16,7 @@ unsafe impl Send for ProbeManualInner {}
 unsafe impl Sync for ProbeManualInner {}
 
 impl Drop for ProbeManualInner {
-    /// Releaes the HaMS ffi on drop
+    /// Releases the HaMS FFI handle on drop
     fn drop(&mut self) {
         // SAFETY: `self.c` is a valid pointer that this struct owns.
         let retval = unsafe { ffi::probe_manual_free(self.c) };
@@ -31,7 +29,7 @@ impl Drop for ProbeManualInner {
 }
 
 impl ProbeManualInner {
-    pub fn new<S>(name: S, valid: bool) -> Result<ProbeManualInner, crate::hamserror::HamsError>
+    pub fn new<S>(name: S, valid: bool) -> Result<ProbeManualInner, HamsError>
     where
         S: std::fmt::Display + Into<String>,
     {
@@ -50,7 +48,7 @@ impl ProbeManualInner {
     }
 
     /// Enable the probe
-    pub fn enable(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn enable(&self) -> Result<(), HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_enable(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
@@ -58,8 +56,9 @@ impl ProbeManualInner {
         }
         Ok(())
     }
+
     /// Disable the probe
-    pub fn disable(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn disable(&self) -> Result<(), HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_disable(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
@@ -69,7 +68,7 @@ impl ProbeManualInner {
     }
 
     /// Toggle the probe
-    pub fn toggle(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn toggle(&self) -> Result<(), HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_toggle(self.c) };
         if retval != crate::hamserror::FFIEnum::Success as i32 {
@@ -77,8 +76,9 @@ impl ProbeManualInner {
         }
         Ok(())
     }
-    // Check the probe
-    pub fn check(&self) -> Result<bool, crate::hamserror::HamsError> {
+
+    /// Check the probe
+    pub fn check(&self) -> Result<bool, HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let retval = unsafe { ffi::probe_manual_check(self.c) };
         if retval == -1 {
@@ -87,18 +87,11 @@ impl ProbeManualInner {
         Ok(retval == 1)
     }
 
-    fn boxed(&self) -> Result<ffi::BProbe, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         // SAFETY: `self.c` is a valid pointer.
         let c = unsafe { ffi::probe_manual_boxed(self.c) };
-
-        if c.is_null() {
-            return Err(crate::hamserror::last_ffi_error("Could not box probe"));
-        }
-
-        // SAFETY: `c` is a valid pointer returned from ffi.
-        let probe = unsafe { BoxedHealthProbe::from_raw(c as *mut ()) };
-
-        Ok(probe)
+        // SAFETY: `BoxedProbe::from_raw` validates non-null and takes ownership until transferred.
+        unsafe { BoxedProbe::from_raw(c) }
     }
 }
 
@@ -112,22 +105,14 @@ pub struct ProbeManual {
 }
 
 impl Probe for ProbeManual {
-    fn boxed(&self) -> Result<ffi::BProbe, HamsError> {
+    fn boxed(&self) -> Result<BoxedProbe, HamsError> {
         self.inner.boxed()
     }
 }
 
 impl ProbeManual {
     /// Construct a new manual probe
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the probe
-    /// * `valid` - The initial state of the probe (true for healthy, false for unhealthy)
-    pub fn new<S: Into<String>>(
-        name: S,
-        valid: bool,
-    ) -> Result<ProbeManual, crate::hamserror::HamsError>
+    pub fn new<S: Into<String>>(name: S, valid: bool) -> Result<ProbeManual, HamsError>
     where
         S: std::fmt::Display,
     {
@@ -137,31 +122,28 @@ impl ProbeManual {
     }
 
     /// Enable the probe (set status to healthy)
-    pub fn enable(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn enable(&self) -> Result<(), HamsError> {
         self.inner.enable()
     }
 
     /// Disable the probe (set status to unhealthy)
-    pub fn disable(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn disable(&self) -> Result<(), HamsError> {
         self.inner.disable()
     }
 
     /// Toggle the probe's status between healthy and unhealthy
-    pub fn toggle(&self) -> Result<(), crate::hamserror::HamsError> {
+    pub fn toggle(&self) -> Result<(), HamsError> {
         self.inner.toggle()
     }
 
     /// Check the current status of the probe
-    ///
-    /// Returns `true` if healthy, `false` otherwise.
-    pub fn check(&self) -> Result<bool, crate::hamserror::HamsError> {
+    pub fn check(&self) -> Result<bool, HamsError> {
         self.inner.check()
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use tokio_util::sync::CancellationToken;
 
     use crate::hams::config::HamsConfig;
@@ -187,20 +169,13 @@ mod tests {
         drop(probe_manual);
     }
 
-    /// Add Manual Probe to Hams
     #[test]
     fn add_manual_probe_to_hams() {
         let hams =
             crate::hams::Hams::new(CancellationToken::new(), &HamsConfig::default()).unwrap();
         let probe_manual = ProbeManual::new("test_probe", true).unwrap();
 
-        println!("Probe: {probe_manual:?}");
-        let _p2 = probe_manual.clone();
-
-        println!("Probe: {:?}", probe_manual);
-
         hams.alive_insert(probe_manual.clone()).unwrap();
-        println!("Probe added to hams: {probe_manual:?}");
         hams.alive_remove(&probe_manual).unwrap();
     }
 }
