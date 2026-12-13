@@ -1,15 +1,20 @@
-import java.lang.invoke.MethodHandle;
+import java.lang.foreign.MemoryAddress;
 
 import com.polecatworks.hams.hams_h;
 
 public class MyJava {
     public void howdy() {
         System.out.println("Howdy from JAVA");
-        hams_h.hello_world();
-        System.out.println("Howdy from JAVA - JUST DID hello_world via foreign and jextract");
-
-
+        MemoryAddress versionPtr = hams_h.hams_version();
+        if (!MemoryAddress.NULL.equals(versionPtr)) {
+            try {
+                System.out.println("Java Panama libhams version: " + versionPtr.getUtf8String(0));
+            } finally {
+                hams_h.hams_version_free(versionPtr);
+            }
+        }
     }
+
     public static void main(String[] args) {
         System.out.println("HELLO from JAVA");
     }

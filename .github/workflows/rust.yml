@@ -34,3 +34,12 @@ jobs:
         LD_LIBRARY_PATH: ${{ github.workspace }}/target/lib
       run: cargo test --verbose
       # https://github.com/DataDog/libdatadog/actions/runs/6962141169/workflow
+    - name: Compile and run sample-c
+      run: |
+        gcc -std=c11 -Wall -Wextra -Werror \
+          -Ihams/target -Iffi-log2/target \
+          sample-c/hello.c \
+          -Ltarget/lib -Wl,-rpath,"${GITHUB_WORKSPACE}/target/lib" -lhams \
+          -o /tmp/hello_c
+        /tmp/hello_c
+        rm -f /tmp/hello_c

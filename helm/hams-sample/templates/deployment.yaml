@@ -65,7 +65,7 @@ spec:
             #     command: ["/bin/sh", "-c", "echo Hello from the postStart handler > /usr/share/message"]
             preStop:
               httpGet:
-                path: /health/shutdown
+                path: {{ .Values.health.prefix }}/shutdown
                 port: health-http
           ports:
             - name: http
@@ -74,13 +74,17 @@ spec:
             - name: health-http
               containerPort: {{ .Values.health.port }}
               protocol: TCP
+          startupProbe:
+            httpGet:
+              path: {{ .Values.health.prefix }}/startup
+              port: health-http
           livenessProbe:
             httpGet:
-              path: /health/alive
+              path: {{ .Values.health.prefix }}/alive
               port: health-http
           readinessProbe:
             httpGet:
-              path: /health/ready
+              path: {{ .Values.health.prefix }}/ready
               port: health-http
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

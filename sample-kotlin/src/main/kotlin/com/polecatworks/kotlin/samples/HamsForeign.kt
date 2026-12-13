@@ -1,153 +1,80 @@
-
 package com.polecatworks.kotlin.samples
 
-import java.lang.foreign.*
-import java.lang.invoke.MethodHandles
-import java.lang.invoke.MethodType
-import java.nio.ByteOrder
-import com.polecatworks.hams.hams_h
-import com.polecatworks.hams.LogParam
-import com.polecatworks.hams.`hello_callback$my_cb`
 import com.polecatworks.hams.ExternCRecord
-import com.polecatworks.hams.RustString
+import com.polecatworks.hams.LogParam
 import com.polecatworks.hams.RustStr
-
+import com.polecatworks.hams.RustString
+import com.polecatworks.hams.hams_h
+import java.lang.foreign.MemoryAddress
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.MemorySession
+import java.lang.foreign.ValueLayout
+import java.nio.charset.StandardCharsets
 
 // https://blog.arkey.fr/2021/09/04/a-practical-look-at-jep-412-in-jdk17-with-libsodium/
-// https://docs.oracle.com/en/java/javase/17/docs/api/jdk.incubator.foreign/jdk/incubator/foreign/package-summary.html
-// https://stackoverflow.com/questions/69321128/how-to-call-a-c-function-from-java-17-using-jep-412-foreign-function-memory-a
+// https://docs.oracle.com/en/java/javase/19/docs/api/java.base/java/lang/foreign/package-summary.html
 
-// internal object IntComparator {
-//     @JvmStatic
-//     fun intCompare(addr1: MemoryAddress, addr2: MemoryAddress): Int {
-//         println("I am going to compare two addresses")
-//         return MemoryAccess.getIntAtOffset(MemorySegment.globalNativeSegment(), addr1.toRawLongValue()) -
-//                 MemoryAccess.getIntAtOffset(MemorySegment.globalNativeSegment(), addr2.toRawLongValue())
-//     }
-// }
-internal object IntComparator {
-    @JvmStatic
-    fun intCompare(addr1: MemoryAddress, addr2: MemoryAddress): Int {
-        return addr1.get(ValueLayout.JAVA_INT, 0) - addr2.get(ValueLayout.JAVA_INT, 0);
+private fun readUtf8Slice(
+    ptr: MemoryAddress,
+    len: Long,
+    session: MemorySession,
+    fallback: String = "",
+): String {
+    if (ptr == MemoryAddress.NULL || len <= 0L) {
+        return fallback
     }
+    val bytes = MemorySegment.ofAddress(ptr, len, session).toArray(ValueLayout.JAVA_BYTE)
+    return String(bytes, StandardCharsets.UTF_8)
 }
 
-internal object HelloCallback {
-  @JvmStatic
-  fun helloCallback() {
-    println("I am the Kotlin callback");
-    println("I have been run")
-  }
-}
-
-class HamsForeign constructor() {
-
-
-
+class HamsForeign {
     init {
-        println("i am creating HamsForeign");
+        println("Initializing HamsForeign logger bridge")
         System.loadLibrary("hams")
-        var session = MemorySession.openImplicit()
+        val session = MemorySession.openImplicit()
 
-        if (false) {
-          var linker = Linker.nativeLinker()
-          var loaderLookup = SymbolLookup.loaderLookup()
+        val myLogParamMS = LogParam.allocate(session)
 
-
-
-
-          var hello_world = linker.downcallHandle(
-            loaderLookup.lookup("hello_world").get(),
-            FunctionDescriptor.ofVoid()
-          )
-
-          hello_world.invoke()
-          println("JUST did a handmade hello_world")
-
-
-          var hello_node = linker.downcallHandle(
-              loaderLookup.lookup("hello_node").get(),
-              FunctionDescriptor.of(ValueLayout.JAVA_LONG)
-          )
-
-          var mynode = hello_node.invoke() as Long
-          println("hello_node replied with ${mynode}")
-
-
-          val intCompareDescriptor = FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
-          val intCompareHandle = MethodHandles.lookup().findStatic(
-            IntComparator::class.java,
-            "intCompare",
-            Linker.upcallType(intCompareDescriptor)
-          )
-
-          // --------------------------------------------------------------
-          // Handcraft  to create a Java Call back function to log
-
-          val helloCallbackDescriptor = FunctionDescriptor.ofVoid()
-          val helloCallbackHandle = MethodHandles.lookup().findStatic(
-            HelloCallback::class.java,
-            "helloCallback",
-            Linker.upcallType(helloCallbackDescriptor)
-          )
-
-
-          val helloCallbackNativeSymbol = linker.upcallStub(
-            helloCallbackHandle, helloCallbackDescriptor, session
-          )
-
-          println("About to make callback [${helloCallbackNativeSymbol} ]")
-          hams_h.hello_callback(helloCallbackNativeSymbol)
-
-          // --------------------------------------------------------------
-          // Create the same callback using the jextract output
-
-          var myCallback = `hello_callback$my_cb`.allocate(
-            {
-              println("I GOT ME a simpler callback")
-            },
-            session
-          )
-
-          hams_h.hello_callback(myCallback)
-
-        }
-
-
-        // --------------------------------------------------------------
-        // create enabled as an instance of the LogParam.enabled class then provide that as a reference into the allocate object of LogParam
-
-        var myLogParamMS = LogParam.allocate(session)
-        // println("LogParam is ${LogParam.sizeof()} bytes")
-
-        var myEnabledMS = LogParam.enabled.allocate({myMemory: MemorySegment ->
-          // println("i am the enabled func");
-          true
+        val myEnabledMS = LogParam.enabled.allocate({ _: MemorySegment ->
+            true
         }, session)
         LogParam.`enabled$set`(myLogParamMS, myEnabledMS.address())
 
-        var myLogMS = LogParam.log.allocate({myMemory: MemoryAddress ->
-          var myExternCRecordMS = ExternCRecord.ofAddress(myMemory, session)
-          var messageMS = ExternCRecord.`message$slice`(myExternCRecordMS)
-          var module_pathMS = ExternCRecord.`module_path$slice`(myExternCRecordMS)
+        val myLogMS = LogParam.log.allocate({ recordAddr: MemoryAddress ->
+            if (recordAddr == MemoryAddress.NULL) {
+                return@allocate
+            }
+            val recordMS = ExternCRecord.ofAddress(recordAddr, session)
+            val messageMS = ExternCRecord.`message$slice`(recordMS)
+            val modulePathMS = ExternCRecord.`module_path$slice`(recordMS)
 
-          println("${RustStr.`ptr$get`(module_pathMS).getUtf8String(0)}:${RustString.`ptr$get`(messageMS).getUtf8String(0)}")
-;
+            val modulePath = readUtf8Slice(
+                RustStr.`ptr$get`(modulePathMS),
+                RustStr.`len$get`(modulePathMS),
+                session,
+                "<unknown>",
+            )
+            val message = readUtf8Slice(
+                RustString.`ptr$get`(messageMS),
+                RustString.`len$get`(messageMS),
+                session,
+            )
+
+            println("Kotlin Log($modulePath): $message")
         }, session)
         LogParam.`log$set`(myLogParamMS, myLogMS.address())
 
-        var myFlushMS = LogParam.flush.allocate({
-          println("")
+        val myFlushMS = LogParam.flush.allocate({
+            System.out.flush()
         }, session)
         LogParam.`flush$set`(myLogParamMS, myFlushMS.address())
-
 
         LogParam.`level$set`(myLogParamMS, hams_h.ExternCLevelFilter_Info().toLong())
 
         hams_h.hams_logger_init(myLogParamMS)
+    }
 
-  }
-  fun checkMeOut() {
-    println("I am checking my Hams out")
-  }
+    fun checkMeOut() {
+        println("HamsForeign logging bridge initialized")
+    }
 }

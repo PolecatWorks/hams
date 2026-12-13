@@ -20,3 +20,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 *   [01. C-ABI / FFI Signature Alignment & Memory-Safety Fixes](./01-ffi-signature-and-memory-safety-spec.md) - `complete`
 *   [02. Millisecond Watchdog Interface & Monotonic Clock for Kick Probe](./02-kick-probe-monotonic-ms-spec.md) - `complete`
 *   [03. Safe Closure-Based Prometheus Metrics & Cross-Boundary FFI Last-Error Forwarding](./03-safe-prometheus-closure-and-ffi-error-forwarding-spec.md) - `complete`
+*   [04. Helm Probe Path Alignment, Self-Contained `hams.h`, & Polyglot Sample C-API Parity](./04-helm-probe-paths-and-polyglot-samples-spec.md) - `complete`
