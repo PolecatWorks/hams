@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: None yet (reverse-engineered baseline from existing implementation; see [Specs Index](../specs/README.md))
+- **Related Specs**: [02-kick-probe-monotonic-ms-spec.md](../specs/02-kick-probe-monotonic-ms-spec.md)
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md)
 
 > [!NOTE]

@@ -18,3 +18,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 ## Index of Specifications
 
 *   [01. C-ABI / FFI Signature Alignment & Memory-Safety Fixes](./01-ffi-signature-and-memory-safety-spec.md) - `complete`
+*   [02. Millisecond Watchdog Interface & Monotonic Clock for Kick Probe](./02-kick-probe-monotonic-ms-spec.md) - `complete`
