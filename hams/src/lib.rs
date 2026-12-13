@@ -1495,7 +1495,7 @@ mod tests {
 
         // Null buffer and undersized buffer must return -1
         assert_eq!(unsafe { hams_last_error_message(ptr::null_mut(), len) }, -1);
-        let mut tiny = [0i8; 1];
+        let mut tiny = [0 as libc::c_char; 1];
         assert_eq!(unsafe { hams_last_error_message(tiny.as_mut_ptr(), 1) }, -1);
 
         let mut buf = vec![0u8; len as usize];
