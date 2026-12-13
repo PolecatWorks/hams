@@ -3,7 +3,7 @@
 - **Status**: `active`
 - **Owner**: PolecatWorks
 - **Last Updated**: `2026-12-13`
-- **Related Specs**: None yet (reverse-engineered baseline from existing implementation; see [Specs Index](../specs/README.md))
+- **Related Specs**: [Spec 04: Helm Probe Path Alignment, Self-Contained `hams.h`, & Polyglot Sample C-API Parity](../specs/04-helm-probe-paths-and-polyglot-samples-spec.md) (see [Specs Index](../specs/README.md))
 - **Canonical Contracts**: [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](../architecture/c-abi-and-ffi-contract.md), [Build System, CI/CD, Multi-Arch Container & Helm Packaging](../architecture/ci-cd-and-packaging.md)
 
 > [!NOTE]
@@ -93,7 +93,7 @@ flowchart TD
 ## 7. Risks, Trade-offs & Open Questions
 
 - **Risks & Mitigations**:
-  - *Sample rot in non-Rust languages*: Currently the C, TypeScript, and Kotlin samples reference legacy initialization symbols from earlier iterations of the C-API and are not yet exercised in CI. Mitigate by bringing them into parity with the current C-API contract and adding automated CI smoke checks.
+  - *Sample rot in non-Rust languages*: While the C, TypeScript, and Kotlin samples have been brought into parity with the current C-API and the C sample is verified automatically in CI, TypeScript and Kotlin samples do not yet run automatically on every pull request. Mitigate by adding automated CI smoke checks for those ecosystems as toolchain coverage expands.
   - *Toolchain weight for multi-language CI*: Mitigate by running path-filtered or containerized sample smoke jobs.
 - **Key Trade-offs**:
   - *Maintaining multiple language samples in one monorepo vs. separate repos*: Keeping samples in-repo makes atomic C-API + sample updates possible, at the cost of managing multiple language toolchains.

@@ -72,7 +72,7 @@ The root `Dockerfile` packages the compiled Linux shared object for downstream m
 
 ## 3. GitHub Actions Workflows (`.github/workflows/`)
 
-- **`rust.yml`**: Runs on `pull_request` to `main` on `ubuntu-latest`. Caches `**/target`, builds `hams` and stages `target/lib/libhams.so`, then runs `cargo build --verbose` and `cargo test --verbose`.
+- **`rust.yml`**: Runs on `pull_request` to `main` on `ubuntu-latest`. Caches `**/target`, builds `hams` and stages `target/lib/libhams.so`, runs `cargo build --verbose` and `cargo test --verbose`, and compiles and executes `sample-c/hello.c` (`gcc -std=c11 -Wall -Wextra -Werror`) against generated `hams.h` / `ffi-log2.h` and `target/lib/libhams.so` as a C-ABI smoke check.
 - **`docker-publish.yml`**: Runs on `push` and `pull_request` to `main`.
   - Uses `dorny/paths-filter@v3` watching `hams/**`, `hamsrs/**`, `ffi-log2/**`, `Dockerfile`, and `.github/workflows/docker-publish.yml`.
   - Builds natively on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) with GitHub Actions Buildx cache (`type=gha`).
@@ -84,14 +84,14 @@ The root `Dockerfile` packages the compiled Linux shared object for downstream m
 
 Provides a starter application chart demonstrating how a Kubernetes workload integrates with HaMS:
 - **Config Validation Init Container**: Runs `sample-rust-shared --config /config/config.yaml validate` in `initContainers` to fail fast on malformed ConfigMaps before the main container starts.
-- **Dedicated Health Port**: Exposes business traffic on `service.internalPort` (`8080`) and HaMS operational endpoints on `health.port` (`8079`, named `health-http`).
-- **Kubernetes Probes & Lifecycle Hooks**: Configures `livenessProbe`, `readinessProbe`, and `lifecycle.preStop` `httpGet` against `health-http`.
+- **Dedicated Health Port & Prefix**: Exposes business traffic on `service.internalPort` (`8080`) and HaMS operational endpoints on `health.port` (`8079`, named `health-http`) with configurable `health.prefix` (default `/hams`).
+- **Kubernetes Probes & Lifecycle Hooks**: Configures `startupProbe` (`{{ .Values.health.prefix }}/startup`), `livenessProbe` (`{{ .Values.health.prefix }}/alive`), `readinessProbe` (`{{ .Values.health.prefix }}/ready`), and `lifecycle.preStop` (`{{ .Values.health.prefix }}/shutdown`) `httpGet` against `health-http`.
 - **Standard K8s Resources**: Includes `Deployment`, `Service`, `ConfigMap` (with config checksum annotation), `ServiceAccount`, optional `Ingress`, and optional `HorizontalPodAutoscaler`.
 
 ---
 
 ## 5. Known Packaging & CI Gaps to Track via Future Specs
 
-1. **Helm probe path alignment**: `helm/hams-sample/templates/deployment.yaml` currently probes `/health/alive`, `/health/ready`, and `/health/shutdown`, whereas `hams/src/hams/webservice.rs` serves `/hams/alive`, `/hams/ready`, and `/hams/shutdown`. These should be aligned (or the prefix made configurable).
-2. **CI quality gates**: `.github/workflows/rust.yml` does not yet run `cargo fmt --check`, `cargo clippy`, `helm lint helm/hams-sample`, Miri checks, or non-Rust sample smoke builds.
+1. **Helm probe path alignment** *(resolved in [Spec 04](../specs/04-helm-probe-paths-and-polyglot-samples-spec.md))*: `helm/hams-sample` now defaults `health.prefix` to `/hams` and configures `startupProbe`, `livenessProbe`, `readinessProbe`, and `preStop` against `/hams/{startup,alive,ready,shutdown}`.
+2. **CI quality gates**: `.github/workflows/rust.yml` now compiles and executes `sample-c` ([Spec 04](../specs/04-helm-probe-paths-and-polyglot-samples-spec.md)), but does not yet run `cargo fmt --check`, `cargo clippy`, `helm lint helm/hams-sample`, Miri checks, or Node.js/Kotlin sample smoke builds.
 3. **Crate & header release automation**: Versioned publishing of `hams`, `hamsrs`, and `ffi-log2` (plus downloadable `libhams` + `hams.h` release archives) is not yet automated.

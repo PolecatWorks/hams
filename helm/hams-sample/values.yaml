@@ -64,6 +64,7 @@ service:
 
 health:
   port: 8079
+  prefix: /hams
 
 ingress:
   enabled: false
