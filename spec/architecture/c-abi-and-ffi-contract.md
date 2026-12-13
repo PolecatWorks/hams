@@ -7,7 +7,7 @@
 
 ## Overview
 
-This document is the canonical technical contract for integrating with **HaMS** across language boundaries. All core capabilities are built into the `hams` crate as a C-compatible dynamic shared library (`crate-type = ["cdylib", "rlib"]`, producing `libhams.so` on Linux and `libhams.dylib` on macOS), with C headers generated automatically at build time via `cbindgen` (`hams/build.rs` → `hams.h`, `ffi-log2/build.rs` → `ffi-log2.h`).
+This document is the canonical technical contract for integrating with **HaMS** across language boundaries. All core capabilities are built into the `hams` crate as a C-compatible dynamic shared library (`crate-type = ["cdylib", "rlib"]`, producing `libhams.so` on Linux and `libhams.dylib` on macOS), with C headers and relocatable `pkg-config` metadata generated automatically at build time (`hams/build.rs` → `hams.h` & `hams.pc`, `ffi-log2/build.rs` → `ffi-log2.h`).
 
 ---
 
@@ -34,7 +34,7 @@ flowchart TB
         Core["hams::hams::Hams + Dedicated Tokio Runtime Thread"]
         Registry["HealthCheck: RwLock of ProbeEntry (Policy + Cache + Metrics)"]
         Probes["Shared Async reqwest::Client + Native Async DNS/TCP + CustomProbe (spawn_blocking)"]
-        Warp["Embedded Warp HTTP Server (/hams/* + Merged Prometheus Exposition)"]
+        Axum["Embedded Axum 0.8 HTTP Server (/hams/* + Merged Prometheus Exposition)"]
     end
 
     RustApp --> HamsWrap & ProbeWraps
@@ -44,7 +44,7 @@ flowchart TB
     PolyApp --> Exports
 
     Exports --> PanicGate --> Core
-    Core --> Warp
+    Core --> Axum
     Core --> Registry --> Probes
     Core --> LogBridge
     LogBridge -.->|"enabled / log / flush"| Consumers
@@ -136,7 +136,7 @@ Every exported C function in `hams` (`#[unsafe(no_mangle)] pub extern "C"`) enfo
 | `hams_logger_init(param: LogParam) -> i32` | Initializes global `ffi-log2` logger once; copies `LogParam` function pointers. |
 | `hams_new(name, version, address) -> *mut Hams` | Borrows input C strings; returns heap-owned opaque `*mut Hams` (null on error). Caller **must** call `hams_free`. *(Pre-1.0 cleanup removes the inert `logging: bool` argument and `HamsConfig::logging`; logging is configured solely via `hams_logger_init`.)* |
 | `hams_free(ptr: *mut Hams) -> i32` | Reclaims `Box<Hams>` and drops it. Pointer must not be used afterward. |
-| `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, **synchronously binds** the Warp HTTP listener on `address`, attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`), and waits until binding succeeds or fails before returning `FFIEnum::Success` (`1`) or an error code (with thread-local last error populated). |
+| `hams_start(ptr: *mut Hams) -> i32` | Spawns dedicated background thread + Tokio runtime, runs preflights/startup tasks, **synchronously binds** the embedded Axum 0.8 HTTP listener on `address`, attaches Unix signal listeners (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`), and waits until binding succeeds or fails before returning `FFIEnum::Success` (`1`) or an error code (with thread-local last error populated). |
 | `hams_drain(ptr: *mut Hams) -> i32` | Programmatically transitions a running HaMS instance into the `Draining` state (idempotent): `/hams/ready` and `/hams/ready_verbose` immediately return `503 Service Unavailable`, `/hams/alive` stays active, and the registered host shutdown callback is invoked at most once per lifecycle. Returns `FFIEnum::Success` (`1`) or `FFIEnum::NotRunning` (`-4`). |
 | `hams_is_draining(ptr: *mut Hams) -> i32` | Returns `1` if the HaMS instance is currently draining, `0` if not draining, or `< 0` on null pointer / error. |
 | `hams_bound_port(ptr: *mut Hams) -> i32` | Returns the bound TCP port (`1..=65535`) while running or draining (including OS-assigned ephemeral ports when configured with `:0`), `0` when stopped/unbound, or `< 0` on null pointer / error. |
@@ -204,13 +204,13 @@ All probes implement `AsyncHealthProbe: Debug + Send + Sync` directly (`fn name(
 - `ExternCLevel` (`Error=1..Trace=5`) & `ExternCLevelFilter` (`Off=0..Trace=5`).
 - `ExternCMetadata { level: ExternCLevel, target: RustStr }`.
 - `ExternCRecord { metadata, message: RustString, module_path: RustStr, file: RustStr, line: i64 }` (`line == -1` represents `None`).
-- `LogParam { enabled, log, flush, level }` — passed to `hams_logger_init`. For Rust hosts, `ffi_log2::log_param()` constructs this automatically from the host's active `log::logger()`.
+- `LogParam { enabled, log, flush, level }` — passed to `hams_logger_init`, which stores the active parameter safely inside `std::sync::OnceLock<LogParam>` (eliminating Rust 2024 `static mut` undefined-behavior warnings while preserving exact C-ABI layout). For Rust hosts, `ffi_log2::log_param()` constructs `LogParam` automatically from the host's active `log::logger()`.
 
 ---
 
 ## 3. Embedded HTTP Operational API Contract
 
-Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; port `0` binds an OS-assigned ephemeral port queryable via `hams_bound_port`). All routes are mounted under `/hams`:
+The embedded HTTP operational server uses `axum` 0.8 (`default-features = false`, `features = ["http1", "tokio", "json"]`) with `axum::serve(...).with_graceful_shutdown(...)` (sharing `reqwest`'s `hyper` 1.x / `hyper-util` dependency stack cleanly and preserving 100% of the `/hams/*` HTTP wire contract). Default bind address: `0.0.0.0:8079` (configurable via `HamsConfig::address`; port `0` binds an OS-assigned ephemeral port queryable via `hams_bound_port`). All routes are mounted under `/hams`:
 
 | Method & Path | Response Content-Type | Success (`200 OK`) | Failure / Degraded |
 | :--- | :--- | :--- | :--- |
@@ -264,3 +264,4 @@ Formatting & Merge Invariants:
 - **Resolved in [Spec 06](../specs/06-graceful-drain-and-synchronous-bind-spec.md)**: Implemented the 3-state `Stopped → Running → Draining → Stopped` lifecycle with synchronous `TcpListener::bind` startup verification, at-most-once host shutdown callbacks, HTTP draining (`/hams/ready` → `503` while `/hams/alive` stays `200`), and additive `hams_drain`, `hams_is_draining`, and `hams_bound_port` C-API exports + safe `hamsrs` wrappers.
 - **Resolved in [Spec 07](../specs/07-probe-architecture-and-custom-probe-capi-spec.md)**: Simplify probe internals by replacing `thin_trait_object` + `FFIProbe` + `Mutex<HashSet>` with opaque `BoxedHealthProbe(Arc<dyn AsyncHealthProbe>)` over `std::sync::RwLock<HashMap<String, Arc<dyn AsyncHealthProbe>>>`; export `probe_custom_new`/`probe_custom_boxed`/`probe_custom_free` and upgrade `hamsrs::ProbeCustom` to wrap a real Rust closure over C-API; consolidate `HttpProbe` onto a shared async `reqwest::Client` and convert `DnsProbe`/`TcpProbe` to native async I/O; remove dead `preflight.rs` (`serde_with`) and inert `hams_new(..., logging)` / `HamsConfig::logging` flag.
 - **Resolved in [Spec 08](../specs/08-probe-observability-and-resilience-spec.md)**: Add additive `hams_alive_insert_with_options`, `hams_ready_insert_with_options`, and `hams_startup_insert_with_options` C-API exports + safe `hamsrs` wrappers; evolve `HealthCheck` to store `Arc<ProbeEntry>` with configurable per-probe timeouts and single-flight TTL caching; enrich `HealthProbeResult` (`duration_ms`, optional `error`, optional `cached`) and network probe error diagnostics on `*_verbose`; emit built-in `hams_draining` and `hams_probe_*` Prometheus metrics merged cleanly into `GET /hams/metrics`.
+- **Planned in Spec 09**: Migrate embedded HTTP server from `warp` to `axum` 0.8 (`default-features = false`, `features = ["http1", "tokio", "json"]`, preserving all `/hams/*` wire contracts); replace `static mut LOGPARAM` in `ffi-log2` with `OnceLock<LogParam>`; slim Cargo dependencies/features and consolidate workspace profiles; generate relocatable `hams.pc` (`pkg-config`) alongside `hams.h`; enforce `cargo fmt`, `cargo clippy -D warnings`, `cargo doc -D warnings`, and `helm lint` in CI; automate multi-platform release tarballs via `scripts/package-release.sh` and `.github/workflows/release.yml`.
