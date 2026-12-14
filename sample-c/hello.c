@@ -434,7 +434,7 @@ int main(void) {
         rc = 8;
         goto cleanup;
     }
-    if (strstr(resp, "hams_probe_status{tier=\"alive\",probe=\"c_custom\"} 1") == NULL) {
+    if (strstr(resp, "hams_probe_status{probe=\"c_custom\",tier=\"alive\"} 1") == NULL) {
         fprintf(stderr, "GET /hams/metrics missing built-in 'hams_probe_status' for c_custom: %s\n", resp);
         rc = 8;
         goto cleanup;

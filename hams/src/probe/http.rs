@@ -3,11 +3,11 @@
 use async_trait::async_trait;
 use ffi_helpers::catch_panic;
 use libc::c_char;
-use log::info;
 use reqwest::{Client, StatusCode};
 use std::ffi::CStr;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
+use tracing::info;
 use url::Url;
 
 use crate::error::HamsError;

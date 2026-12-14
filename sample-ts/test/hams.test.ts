@@ -121,11 +121,11 @@ test('libhams version, error forwarding, logging, probes, custom probe, dynamic 
         const metricsBody = await metricsResp.text();
         assert.ok(metricsBody.includes('hams_draining 0'), metricsBody);
         assert.ok(
-            metricsBody.includes('hams_probe_status{tier="alive",probe="ts_custom"} 1'),
+            metricsBody.includes('hams_probe_status{probe="ts_custom",tier="alive"} 1'),
             metricsBody,
         );
         assert.ok(
-            metricsBody.includes('hams_probe_cache_hits_total{tier="ready",probe="ts_cached"} 2'),
+            metricsBody.includes('hams_probe_cache_hits_total{probe="ts_cached",tier="ready"} 2'),
             metricsBody,
         );
 

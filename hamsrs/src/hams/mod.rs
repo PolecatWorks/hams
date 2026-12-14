@@ -951,12 +951,12 @@ mod tests {
         let metrics = http_get("/hams/metrics");
         assert!(metrics.contains("200 OK"), "{metrics}");
         assert!(
-            metrics.contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"rs_cached\"} 1\n"),
+            metrics.contains("hams_probe_cache_hits_total{probe=\"rs_cached\",tier=\"ready\"} 1\n"),
             "{metrics}"
         );
         assert!(
             metrics.contains(
-                "hams_probe_checks_total{tier=\"alive\",probe=\"rs_slow\",result=\"timeout\"} 1\n"
+                "hams_probe_checks_total{probe=\"rs_slow\",result=\"timeout\",tier=\"alive\"} 1\n"
             ),
             "{metrics}"
         );

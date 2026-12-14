@@ -19,9 +19,9 @@ use ffi_helpers::catch_panic;
 use ffi_log2::{LogParam, logger_init};
 use hams::config::{HamsConfig, TaskConfig};
 use libc::c_void;
-use log::{error, info};
 use probe::kick::Kick;
 use probe::manual::Manual;
+use tracing::{error, info};
 
 use std::ffi::{CStr, CString};
 use std::panic::AssertUnwindSafe;

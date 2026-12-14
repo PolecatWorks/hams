@@ -4,8 +4,8 @@
 //! The second function run_in_tokio_with_cancel allows the creation of a CancellationToken which can be used to shut down the tokio async.
 
 use crate::error::HamsError;
-use log::info;
 use std::future::Future;
+use tracing::info;
 
 /// run async function inside tokio instance on current thread
 pub fn run_in_tokio<F, T>(my_function: F) -> F::Output

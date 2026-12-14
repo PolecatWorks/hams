@@ -1,25 +1,26 @@
 //! Kubernetes-aware secret directory watcher with atomic `..data` symlink swap detection,
 //! debounced filesystem notifications, periodic fallback polling, SHA-256 content diffing,
-//! and HaMS Prometheus telemetry.
+//! and HaMS Prometheus telemetry backed by [`prometheus`] and [`tracing`].
 
 mod snapshot;
 
-use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use log::{info, warn};
 use notify::{RecursiveMode, Watcher};
+use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
 use self::snapshot::{compute_directory_digest, format_digest_prefix};
 
-/// Typed errors returned by [`SecretWatcher`] configuration validation, scanning, or OS watch setup.
+/// Typed errors returned by [`SecretWatcher`] configuration validation, scanning, telemetry
+/// recording/encoding, or OS watch setup.
 #[derive(Debug, Error)]
 pub enum WatcherError {
     /// Watcher name was empty or whitespace-only.
@@ -61,6 +62,18 @@ pub enum WatcherError {
         #[source]
         source: notify::Error,
     },
+    /// System clock error when computing Unix reload timestamps.
+    #[error("system clock error computing reload timestamp: {0}")]
+    SystemTime(#[from] std::time::SystemTimeError),
+    /// Prometheus metric registration or encoding error.
+    #[error("failed to encode watcher Prometheus metrics: {0}")]
+    Metrics(#[from] prometheus::Error),
+    /// Integer range conversion error when exporting counter/gauge values.
+    #[error("integer conversion error exporting watcher metrics: {0}")]
+    IntegerConversion(#[from] std::num::TryFromIntError),
+    /// Blocking directory scan task panicked or was cancelled unexpectedly.
+    #[error("secret watcher scan task join error: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Configuration for a [`SecretWatcher`] instance.
@@ -184,17 +197,20 @@ impl SecretWatcherHandle {
         self.tx.borrow().clone()
     }
 
-    /// Records the outcome of a consumer application's credential reload attempt.
+    /// Records the outcome of a consumer application's credential reload attempt using a typed
+    /// [`std::error::Error`] implementation (owned or borrowed `&E`).
     ///
-    /// Updates Prometheus counters and logs outcome metadata without logging any secret values.
-    pub fn record_reload_result(&self, result: Result<(), &str>) {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+    /// Updates Prometheus counters and emits structured [`tracing`] events without logging any
+    /// secret values.
+    pub fn record_reload_result<E>(&self, result: Result<(), E>) -> Result<(), WatcherError>
+    where
+        E: std::error::Error,
+    {
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         self.state
             .last_reload_unix_secs
             .store(now_secs, Ordering::Relaxed);
+        let generation = self.state.generation.load(Ordering::Relaxed);
 
         match result {
             Ok(()) => {
@@ -203,24 +219,26 @@ impl SecretWatcherHandle {
                     .fetch_add(1, Ordering::Relaxed);
                 self.state.last_reload_ok.store(true, Ordering::Release);
                 info!(
-                    "SecretWatcher '{}' consumer reload succeeded (generation={})",
-                    self.state.name,
-                    self.state.generation.load(Ordering::Relaxed)
+                    watcher = %self.state.name,
+                    generation,
+                    "secret watcher consumer reload succeeded"
                 );
             }
-            Err(reason) => {
+            Err(err) => {
                 self.state
                     .reloads_failed_total
                     .fetch_add(1, Ordering::Relaxed);
                 self.state.last_reload_ok.store(false, Ordering::Release);
                 warn!(
-                    "SecretWatcher '{}' consumer reload failed (generation={}): {}",
-                    self.state.name,
-                    self.state.generation.load(Ordering::Relaxed),
-                    reason
+                    watcher = %self.state.name,
+                    generation,
+                    error = %err,
+                    "secret watcher consumer reload failed"
                 );
             }
         }
+
+        Ok(())
     }
 
     /// Returns a point-in-time snapshot of all watcher telemetry counters.
@@ -236,104 +254,102 @@ impl SecretWatcherHandle {
         }
     }
 
-    /// Renders watcher metrics in Prometheus text exposition format (`0.0.4`).
-    pub fn render_prometheus(&self) -> String {
+    /// Renders watcher metrics in Prometheus text exposition format (`0.0.4`) via [`prometheus`].
+    pub fn render_prometheus(&self) -> Result<String, WatcherError> {
         format_watcher_metrics(&[self.metrics()])
     }
 }
 
-/// Formats one or more [`WatcherMetricsSnapshot`] records in Prometheus 0.0.4 text exposition
-/// format, emitting each `# HELP` and `# TYPE` metric family header once in deterministic watcher
-/// name order.
-pub(crate) fn format_watcher_metrics(snapshots: &[WatcherMetricsSnapshot]) -> String {
+/// Registers Prometheus metric families for one or more [`WatcherMetricsSnapshot`] records into
+/// the supplied [`prometheus::Registry`].
+pub(crate) fn register_watcher_metrics(
+    registry: &Registry,
+    snapshots: &[WatcherMetricsSnapshot],
+) -> Result<(), WatcherError> {
     if snapshots.is_empty() {
-        return String::new();
+        return Ok(());
     }
 
-    let mut sorted: Vec<&WatcherMetricsSnapshot> = snapshots.iter().collect();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let generation = IntGaugeVec::new(
+        Opts::new(
+            "hams_secret_watcher_generation",
+            "Latest observed secret snapshot generation",
+        ),
+        &["watcher"],
+    )?;
+    let changes_total = IntCounterVec::new(
+        Opts::new(
+            "hams_secret_watcher_changes_total",
+            "Total distinct secret directory changes detected",
+        ),
+        &["watcher"],
+    )?;
+    let reloads_total = IntCounterVec::new(
+        Opts::new(
+            "hams_secret_watcher_reloads_total",
+            "Total consumer secret reload attempts by status",
+        ),
+        &["watcher", "status"],
+    )?;
+    let last_reload_ok = IntGaugeVec::new(
+        Opts::new(
+            "hams_secret_watcher_last_reload_ok",
+            "Whether the last consumer secret reload succeeded (1=ok, 0=failed)",
+        ),
+        &["watcher"],
+    )?;
+    let last_reload_timestamp = IntGaugeVec::new(
+        Opts::new(
+            "hams_secret_watcher_last_reload_timestamp_seconds",
+            "Unix timestamp of the last consumer secret reload attempt",
+        ),
+        &["watcher"],
+    )?;
 
-    let mut out = String::with_capacity(512 + sorted.len() * 256);
-
-    let _ = writeln!(
-        out,
-        "# HELP hams_secret_watcher_generation Latest observed secret snapshot generation"
-    );
-    let _ = writeln!(out, "# TYPE hams_secret_watcher_generation gauge");
-    for snap in &sorted {
-        let label = crate::hams::metrics::escape_label_value(&snap.name);
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_generation{{watcher=\"{label}\"}} {}",
-            snap.generation
-        );
+    for snap in snapshots {
+        let name = snap.name.as_str();
+        generation
+            .get_metric_with_label_values(&[name])?
+            .set(i64::try_from(snap.generation)?);
+        changes_total
+            .get_metric_with_label_values(&[name])?
+            .inc_by(snap.changes_total);
+        reloads_total
+            .get_metric_with_label_values(&[name, "success"])?
+            .inc_by(snap.reloads_succeeded_total);
+        reloads_total
+            .get_metric_with_label_values(&[name, "failure"])?
+            .inc_by(snap.reloads_failed_total);
+        last_reload_ok
+            .get_metric_with_label_values(&[name])?
+            .set(i64::from(snap.last_reload_ok));
+        last_reload_timestamp
+            .get_metric_with_label_values(&[name])?
+            .set(i64::try_from(snap.last_reload_unix_secs)?);
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_secret_watcher_changes_total Total distinct secret directory changes detected"
-    );
-    let _ = writeln!(out, "# TYPE hams_secret_watcher_changes_total counter");
-    for snap in &sorted {
-        let label = crate::hams::metrics::escape_label_value(&snap.name);
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_changes_total{{watcher=\"{label}\"}} {}",
-            snap.changes_total
-        );
+    registry.register(Box::new(generation))?;
+    registry.register(Box::new(changes_total))?;
+    registry.register(Box::new(reloads_total))?;
+    registry.register(Box::new(last_reload_ok))?;
+    registry.register(Box::new(last_reload_timestamp))?;
+
+    Ok(())
+}
+
+/// Formats one or more [`WatcherMetricsSnapshot`] records in Prometheus 0.0.4 text exposition
+/// format using [`prometheus::Registry`] and [`prometheus::TextEncoder`].
+pub(crate) fn format_watcher_metrics(
+    snapshots: &[WatcherMetricsSnapshot],
+) -> Result<String, WatcherError> {
+    if snapshots.is_empty() {
+        return Ok(String::new());
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_secret_watcher_reloads_total Total consumer secret reload attempts by status"
-    );
-    let _ = writeln!(out, "# TYPE hams_secret_watcher_reloads_total counter");
-    for snap in &sorted {
-        let label = crate::hams::metrics::escape_label_value(&snap.name);
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_reloads_total{{watcher=\"{label}\",status=\"success\"}} {}",
-            snap.reloads_succeeded_total
-        );
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_reloads_total{{watcher=\"{label}\",status=\"failure\"}} {}",
-            snap.reloads_failed_total
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP hams_secret_watcher_last_reload_ok Whether the last consumer secret reload succeeded (1=ok, 0=failed)"
-    );
-    let _ = writeln!(out, "# TYPE hams_secret_watcher_last_reload_ok gauge");
-    for snap in &sorted {
-        let label = crate::hams::metrics::escape_label_value(&snap.name);
-        let ok_val = u8::from(snap.last_reload_ok);
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_last_reload_ok{{watcher=\"{label}\"}} {ok_val}"
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP hams_secret_watcher_last_reload_timestamp_seconds Unix timestamp of the last consumer secret reload attempt"
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE hams_secret_watcher_last_reload_timestamp_seconds gauge"
-    );
-    for snap in &sorted {
-        let label = crate::hams::metrics::escape_label_value(&snap.name);
-        let _ = writeln!(
-            out,
-            "hams_secret_watcher_last_reload_timestamp_seconds{{watcher=\"{label}\"}} {}",
-            snap.last_reload_unix_secs
-        );
-    }
-
-    out
+    let registry = Registry::new();
+    register_watcher_metrics(&registry, snapshots)?;
+    let families = registry.gather();
+    Ok(TextEncoder::new().encode_to_string(&families)?)
 }
 
 /// Kubernetes-aware secret directory watcher.
@@ -366,14 +382,14 @@ impl SecretWatcher {
         };
 
         info!(
-            "SecretWatcher '{}' initialized: dir={}, files={}, digest={}",
-            config.name,
-            config.watch_dir.display(),
-            initial.file_count,
-            initial.digest_prefix()
+            watcher = %config.name,
+            watch_dir = %config.watch_dir.display(),
+            files = initial.file_count,
+            digest = %initial.digest_prefix(),
+            "secret watcher initialized"
         );
 
-        let (tx, _rx) = watch::channel(initial);
+        let tx = watch::Sender::new(initial);
         let state = Arc::new(WatcherState {
             name: config.name.clone(),
             generation: AtomicU64::new(0),
@@ -410,11 +426,21 @@ impl SecretWatcher {
 
         let mut fs_watcher =
             notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-                Ok(_event) => {
-                    let _ = event_tx.try_send(());
-                }
+                Ok(_event) => match event_tx.try_send(()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        debug!(
+                            watcher = %name_for_cb,
+                            "secret watcher event channel closed before notification delivery"
+                        );
+                    }
+                },
                 Err(err) => {
-                    warn!("SecretWatcher '{}' notify error: {}", name_for_cb, err);
+                    warn!(
+                        watcher = %name_for_cb,
+                        error = %err,
+                        "secret watcher notify error"
+                    );
                 }
             })
             .map_err(|source| WatcherError::NotifyInit {
@@ -430,13 +456,13 @@ impl SecretWatcher {
             })?;
 
         info!(
-            "SecretWatcher '{}' watching {} (debounce={:?}, poll_interval={:?}, max_walk_depth={}, transient_retry_delay={:?})",
-            self.config.name,
-            self.config.watch_dir.display(),
-            self.config.debounce,
-            self.config.poll_interval,
-            self.config.max_walk_depth,
-            self.config.transient_retry_delay
+            watcher = %self.config.name,
+            watch_dir = %self.config.watch_dir.display(),
+            debounce_ms = self.config.debounce.as_millis() as u64,
+            poll_interval_ms = self.config.poll_interval.as_millis() as u64,
+            max_walk_depth = self.config.max_walk_depth,
+            transient_retry_delay_ms = self.config.transient_retry_delay.as_millis() as u64,
+            "secret watcher started"
         );
 
         let mut poll_ticker = tokio::time::interval(self.config.poll_interval);
@@ -448,7 +474,7 @@ impl SecretWatcher {
             tokio::select! {
                 biased;
                 _ = ct.cancelled() => {
-                    info!("SecretWatcher '{}' shutting down", self.config.name);
+                    info!(watcher = %self.config.name, "secret watcher shutting down");
                     break;
                 }
                 maybe_ev = event_rx.recv() => {
@@ -460,7 +486,10 @@ impl SecretWatcher {
                                 tokio::select! {
                                     biased;
                                     _ = ct.cancelled() => {
-                                        info!("SecretWatcher '{}' cancelled during debounce", self.config.name);
+                                        info!(
+                                            watcher = %self.config.name,
+                                            "secret watcher cancelled during debounce"
+                                        );
                                         return Ok(());
                                     }
                                     _ = &mut debounce_sleep => break,
@@ -471,13 +500,13 @@ impl SecretWatcher {
                                     }
                                 }
                             }
-                            self.rescan_and_publish().await;
+                            self.handle_rescan_cycle().await?;
                         }
                         None => break,
                     }
                 }
                 _ = poll_ticker.tick() => {
-                    self.rescan_and_publish().await;
+                    self.handle_rescan_cycle().await?;
                 }
             }
         }
@@ -486,36 +515,33 @@ impl SecretWatcher {
         Ok(())
     }
 
-    async fn rescan_and_publish(&self) {
+    async fn handle_rescan_cycle(&self) -> Result<(), WatcherError> {
+        match self.rescan_and_publish().await {
+            Ok(()) => Ok(()),
+            Err(err @ WatcherError::ScanFailed { .. }) => {
+                warn!(
+                    watcher = %self.config.name,
+                    error = %err,
+                    "secret watcher scan failed; retaining previous snapshot"
+                );
+                Ok(())
+            }
+            Err(fatal) => Err(fatal),
+        }
+    }
+
+    async fn rescan_and_publish(&self) -> Result<(), WatcherError> {
         let watch_dir = self.config.watch_dir.clone();
         let max_walk_depth = self.config.max_walk_depth;
         let transient_retry_delay = self.config.transient_retry_delay;
-        let scan_res = tokio::task::spawn_blocking(move || {
+        let (new_digest, file_count) = tokio::task::spawn_blocking(move || {
             compute_directory_digest(&watch_dir, max_walk_depth, transient_retry_delay)
         })
-        .await;
-
-        let (new_digest, file_count) = match scan_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                warn!(
-                    "SecretWatcher '{}' scan failed (retaining previous snapshot): {}",
-                    self.config.name, err
-                );
-                return;
-            }
-            Err(join_err) => {
-                warn!(
-                    "SecretWatcher '{}' scan task panicked/cancelled: {}",
-                    self.config.name, join_err
-                );
-                return;
-            }
-        };
+        .await??;
 
         let current = self.handle.latest();
         if new_digest == current.digest_sha256 {
-            return;
+            return Ok(());
         }
 
         let next_gen = current.generation.saturating_add(1);
@@ -536,14 +562,15 @@ impl SecretWatcher {
             .fetch_add(1, Ordering::Relaxed);
 
         info!(
-            "SecretWatcher '{}' detected change: generation={}, files={}, digest={}",
-            self.config.name,
-            next_snapshot.generation,
-            next_snapshot.file_count,
-            next_snapshot.digest_prefix()
+            watcher = %self.config.name,
+            generation = next_snapshot.generation,
+            files = next_snapshot.file_count,
+            digest = %next_snapshot.digest_prefix(),
+            "secret watcher detected directory change"
         );
 
-        let _ = self.handle.tx.send(next_snapshot);
+        self.handle.tx.send_replace(next_snapshot);
+        Ok(())
     }
 }
 
@@ -554,6 +581,12 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    #[derive(Debug, Error)]
+    enum TestReloadError {
+        #[error("database probe timed out")]
+        ProbeTimeout,
+    }
 
     fn test_config(name: &str, watch_dir: impl Into<PathBuf>) -> SecretWatcherConfig {
         SecretWatcherConfig {
@@ -818,8 +851,12 @@ mod tests {
         let watcher = SecretWatcher::new(test_config("db-secrets", dir.path())).unwrap();
         let handle = watcher.handle();
 
-        handle.record_reload_result(Ok(()));
-        handle.record_reload_result(Err("probe timeout"));
+        handle
+            .record_reload_result(Ok::<(), TestReloadError>(()))
+            .unwrap();
+        handle
+            .record_reload_result(Err(TestReloadError::ProbeTimeout))
+            .unwrap();
 
         let snap = handle.metrics();
         assert_eq!(snap.reloads_succeeded_total, 1);
@@ -827,12 +864,12 @@ mod tests {
         assert!(!snap.last_reload_ok);
         assert!(snap.last_reload_unix_secs > 0);
 
-        let prom = handle.render_prometheus();
+        let prom = handle.render_prometheus().unwrap();
         assert!(prom.contains(
-            "hams_secret_watcher_reloads_total{watcher=\"db-secrets\",status=\"success\"} 1"
+            "hams_secret_watcher_reloads_total{status=\"success\",watcher=\"db-secrets\"} 1"
         ));
         assert!(prom.contains(
-            "hams_secret_watcher_reloads_total{watcher=\"db-secrets\",status=\"failure\"} 1"
+            "hams_secret_watcher_reloads_total{status=\"failure\",watcher=\"db-secrets\"} 1"
         ));
         assert!(prom.contains("hams_secret_watcher_last_reload_ok{watcher=\"db-secrets\"} 0"));
         assert!(!prom.contains("TOP_SECRET_VALUE_999"));
@@ -840,7 +877,7 @@ mod tests {
 
     #[test]
     fn test_format_watcher_metrics_groups_families_and_sorts_deterministically() {
-        assert_eq!(format_watcher_metrics(&[]), "");
+        assert_eq!(format_watcher_metrics(&[]).unwrap(), "");
 
         let snaps = vec![
             WatcherMetricsSnapshot {
@@ -863,7 +900,7 @@ mod tests {
             },
         ];
 
-        let text = format_watcher_metrics(&snaps);
+        let text = format_watcher_metrics(&snaps).unwrap();
         assert_eq!(
             text.matches("# HELP hams_secret_watcher_generation")
                 .count(),
