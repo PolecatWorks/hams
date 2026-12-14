@@ -1,0 +1,37 @@
+name: Cleanup Old Container Images
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup-ghcr:
+    name: Prune unpromoted GHCR images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune old unpromoted images in hams package
+        uses: snok/container-retention-policy@v2.2.1
+        with:
+          image-names: hams
+          account-type: org
+          cut-off: 2 weeks ago UTC
+          timestamp-to-use: updated_at
+          keep-at-least: 1
+          skip-tags: main,latest,buildcache-*,*.*.*,v*.*,v*.*.*
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune legacy images in hams/dev package
+        continue-on-error: true
+        uses: snok/container-retention-policy@v2.2.1
+        with:
+          image-names: hams/dev
+          account-type: org
+          cut-off: 2 weeks ago UTC
+          timestamp-to-use: updated_at
+          keep-at-least: 1
+          skip-tags: main,latest,buildcache-*,*.*.*,v*.*,v*.*.*
+          token: ${{ secrets.GITHUB_TOKEN }}
