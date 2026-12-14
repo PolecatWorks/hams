@@ -182,7 +182,10 @@ hams.start()?;
 tokio::spawn(async move {
     while rx.changed().await.is_ok() {
         // Reload config, probe DB, call pool.set_connect_options(...), etc.
-        handle.record_reload_result(Ok(()));
+        let reload_res: Result<(), MyReloadError> = reload_credentials().await;
+        if let Err(err) = handle.record_reload_result(reload_res) {
+            tracing::error!(error = %err, "failed to record secret reload metrics");
+        }
     }
 });
 ```

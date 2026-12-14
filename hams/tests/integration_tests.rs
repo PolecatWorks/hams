@@ -732,12 +732,12 @@ async fn test_probe_timeout_verbose_error_and_metrics() {
         .unwrap();
     assert!(
         metrics_body.contains(
-            "hams_probe_checks_total{tier=\"ready\",probe=\"hung_dep\",result=\"timeout\"} 1\n"
+            "hams_probe_checks_total{probe=\"hung_dep\",result=\"timeout\",tier=\"ready\"} 1\n"
         ),
         "metrics_body: {metrics_body}"
     );
     assert!(
-        metrics_body.contains("hams_probe_status{tier=\"ready\",probe=\"hung_dep\"} 0\n"),
+        metrics_body.contains("hams_probe_status{probe=\"hung_dep\",tier=\"ready\"} 0\n"),
         "metrics_body: {metrics_body}"
     );
 
@@ -844,18 +844,18 @@ async fn test_probe_ttl_cache_single_flight_and_negative_caching() {
         .unwrap();
     assert!(
         metrics_body
-            .contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"shared_dep\"} 8\n"),
+            .contains("hams_probe_cache_hits_total{probe=\"shared_dep\",tier=\"ready\"} 8\n"),
         "metrics_body: {metrics_body}"
     );
     assert!(
         metrics_body.contains(
-            "hams_probe_checks_total{tier=\"ready\",probe=\"shared_dep\",result=\"pass\"} 1\n"
+            "hams_probe_checks_total{probe=\"shared_dep\",result=\"pass\",tier=\"ready\"} 1\n"
         ),
         "metrics_body: {metrics_body}"
     );
     assert!(
         metrics_body.contains(
-            "hams_probe_checks_total{tier=\"ready\",probe=\"shared_dep\",result=\"error\"} 1\n"
+            "hams_probe_checks_total{probe=\"shared_dep\",result=\"error\",tier=\"ready\"} 1\n"
         ),
         "metrics_body: {metrics_body}"
     );
@@ -914,11 +914,11 @@ async fn test_builtin_prometheus_metrics_merge_drain_and_removal_cleanup() {
         .unwrap();
     assert!(metrics_1.contains("hams_draining 0\n"), "{metrics_1}");
     assert!(
-        metrics_1.contains("hams_probe_status{tier=\"alive\",probe=\"mem_alive\"} 1\n"),
+        metrics_1.contains("hams_probe_status{probe=\"mem_alive\",tier=\"alive\"} 1\n"),
         "{metrics_1}"
     );
     assert!(
-        metrics_1.contains("hams_probe_status{tier=\"ready\",probe=\"temp_ready\"} 1\n"),
+        metrics_1.contains("hams_probe_status{probe=\"temp_ready\",tier=\"ready\"} 1\n"),
         "{metrics_1}"
     );
     assert!(
@@ -1135,12 +1135,12 @@ async fn test_ffi_insert_with_options_timeout_and_cache() {
         .await
         .unwrap();
     assert!(
-        metrics.contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"ffi_cached\"} 1\n"),
+        metrics.contains("hams_probe_cache_hits_total{probe=\"ffi_cached\",tier=\"ready\"} 1\n"),
         "metrics: {metrics}"
     );
     assert!(
         metrics.contains(
-            "hams_probe_checks_total{tier=\"alive\",probe=\"ffi_slow\",result=\"timeout\"} 1\n"
+            "hams_probe_checks_total{probe=\"ffi_slow\",result=\"timeout\",tier=\"alive\"} 1\n"
         ),
         "metrics: {metrics}"
     );
@@ -1226,7 +1226,9 @@ async fn test_secret_watcher_integrated_with_hams_and_metrics() {
         .expect("watch channel open");
     assert_eq!(rx.borrow().generation, 1);
 
-    handle.record_reload_result(Ok(()));
+    handle
+        .record_reload_result(Ok::<(), std::io::Error>(()))
+        .expect("record reload result");
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1242,7 +1244,7 @@ async fn test_secret_watcher_integrated_with_hams_and_metrics() {
     assert!(body.contains("hams_secret_watcher_generation{watcher=\"db-secrets\"} 1"));
     assert!(body.contains("hams_secret_watcher_changes_total{watcher=\"db-secrets\"} 1"));
     assert!(body.contains(
-        "hams_secret_watcher_reloads_total{watcher=\"db-secrets\",status=\"success\"} 1"
+        "hams_secret_watcher_reloads_total{status=\"success\",watcher=\"db-secrets\"} 1"
     ));
     assert!(body.contains("hams_secret_watcher_last_reload_ok{watcher=\"db-secrets\"} 1"));
     assert!(!body.contains("SUPER_SECRET_OLD"));

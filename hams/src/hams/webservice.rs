@@ -102,6 +102,10 @@ impl IntoResponse for HamsError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Watcher Error: {e}"),
             ),
+            HamsError::Metrics(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Metrics Error: {e}"),
+            ),
         };
 
         (code, Json(message)).into_response()
@@ -136,9 +140,9 @@ mod handlers {
     use super::{Hams, HealthCheckResult, IntoResponse, Json, Response, header};
     use crate::{error::HamsError, probe::HealthProbeResult};
     use axum::extract::State;
-    use log::info;
     use serde::Serialize;
     use std::time::SystemTime;
+    use tracing::info;
 
     /// Reply structure for Version response
     #[derive(Serialize)]
@@ -236,8 +240,8 @@ mod handlers {
             }
         };
 
-        let body = hams.merge_metrics(host_metrics.as_deref());
-        Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
+        let body = hams.merge_metrics(host_metrics.as_deref())?;
+        Ok(([(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response())
     }
 
     #[cfg(test)]

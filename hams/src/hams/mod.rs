@@ -1,7 +1,7 @@
 mod check;
 /// Configuration structures and defaults for HaMS and probe policies
 pub mod config;
-pub(crate) mod metrics;
+mod metrics;
 mod webservice;
 
 use std::{
@@ -23,8 +23,8 @@ pub use config::ProbePolicy;
 use config::{HamsConfig, TaskConfig};
 use futures_util::future::join_all;
 use libc::c_void;
-use log::{error, info, warn};
 use tokio::signal::unix::signal;
+use tracing::{error, info, warn};
 
 use std::ffi::CStr;
 use std::fmt;
@@ -444,24 +444,22 @@ impl Hams {
 
     /// Render built-in Prometheus 0.0.4 metrics across `alive`, `ready`, and `startup` tiers,
     /// `hams_draining`, and any registered [`crate::watcher::SecretWatcher`] instances.
-    pub fn render_builtin_metrics(&self) -> String {
+    pub fn render_builtin_metrics(&self) -> Result<String, HamsError> {
         let mut snapshots = self.alive.metric_snapshots();
         snapshots.extend(self.ready.metric_snapshots());
         snapshots.extend(self.startup.metric_snapshots());
-        let mut out = metrics::format_prometheus_metrics(self.is_draining(), &snapshots);
-        if let Ok(watchers) = self.secret_watchers.lock() {
-            let watcher_snapshots: Vec<_> = watchers
-                .iter()
-                .map(|watcher| watcher.handle().metrics())
-                .collect();
-            out.push_str(&crate::watcher::format_watcher_metrics(&watcher_snapshots));
-        }
-        out
+        let watcher_snapshots: Vec<_> = self
+            .secret_watchers
+            .lock()?
+            .iter()
+            .map(|watcher| watcher.handle().metrics())
+            .collect();
+        metrics::format_prometheus_metrics(self.is_draining(), &snapshots, &watcher_snapshots)
     }
 
-    pub(crate) fn merge_metrics(&self, host: Option<&str>) -> String {
-        let builtin = self.render_builtin_metrics();
-        metrics::merge_prometheus_metrics(&builtin, host)
+    pub(crate) fn merge_metrics(&self, host: Option<&str>) -> Result<String, HamsError> {
+        let builtin = self.render_builtin_metrics()?;
+        Ok(metrics::merge_prometheus_metrics(&builtin, host))
     }
 
     /// Insert probe to preflight checks.
@@ -582,9 +580,7 @@ impl Hams {
             }
         };
 
-        if let Ok(mut guard) = self.bound_address.lock() {
-            *guard = Some(bound_addr);
-        }
+        *self.bound_address.lock()? = Some(bound_addr);
 
         let mut sig_interrupt = match signal(SignalKind::interrupt()) {
             Ok(s) => s,

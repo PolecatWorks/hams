@@ -3,10 +3,10 @@
 use async_trait::async_trait;
 use ffi_helpers::catch_panic;
 use libc::c_char;
-use log::info;
 use std::ffi::CStr;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
+use tracing::info;
 
 use crate::error::HamsError;
 

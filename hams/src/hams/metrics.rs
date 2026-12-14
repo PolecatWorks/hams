@@ -1,17 +1,24 @@
-//! Built-in Prometheus 0.0.4 metrics tracking and exposition formatting for HaMS probes and drain state.
+//! Built-in Prometheus 0.0.4 metrics tracking and exposition formatting for HaMS probes,
+//! drain state, and secret watchers backed by the [`prometheus`] crate.
 
-use std::fmt::Write;
 use std::time::Duration;
+
+use prometheus::{
+    GaugeVec, Histogram, HistogramOpts, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
+    core::{Collector, Desc, Metric},
+    proto::{LabelPair, MetricFamily, MetricType},
+};
+
+use crate::{error::HamsError, watcher::WatcherMetricsSnapshot};
 
 /// Histogram upper bounds (seconds) matching standard Prometheus HTTP/probe latency buckets.
 pub(crate) const PROBE_DURATION_BUCKETS: [f64; 11] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];
 
-/// Canonical Prometheus `le` label strings aligned 1:1 with [`PROBE_DURATION_BUCKETS`].
-pub(crate) const PROBE_DURATION_BUCKET_LABELS: [&str; 11] = [
-    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5",
-];
+const PROBE_DURATION_NAME: &str = "hams_probe_duration_seconds";
+const PROBE_DURATION_HELP: &str = "Histogram of live probe evaluation latency in seconds";
 
 /// Classification of a single live probe evaluation outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +30,7 @@ pub(crate) enum ProbeOutcome {
 }
 
 /// Per-probe telemetry accumulated on each live check and cache hit.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProbeMetrics {
     evaluated: bool,
     last_valid: bool,
@@ -34,16 +41,27 @@ pub(crate) struct ProbeMetrics {
     checks_timeout: u64,
     cache_enabled: bool,
     cache_hits: u64,
-    bucket_counts: [u64; 11],
-    duration_sum_secs: f64,
-    duration_count: u64,
+    duration_histogram: Histogram,
 }
 
 impl ProbeMetrics {
     pub(crate) fn new(cache_enabled: bool) -> Self {
+        let duration_histogram = Histogram::with_opts(
+            HistogramOpts::new(PROBE_DURATION_NAME, PROBE_DURATION_HELP)
+                .buckets(PROBE_DURATION_BUCKETS.to_vec()),
+        )
+        .expect("static hams_probe_duration_seconds histogram options must be valid");
         Self {
+            evaluated: false,
+            last_valid: false,
+            last_duration_secs: 0.0,
+            checks_pass: 0,
+            checks_fail: 0,
+            checks_error: 0,
+            checks_timeout: 0,
             cache_enabled,
-            ..Self::default()
+            cache_hits: 0,
+            duration_histogram,
         }
     }
 
@@ -60,13 +78,7 @@ impl ProbeMetrics {
             ProbeOutcome::Timeout => self.checks_timeout += 1,
         }
 
-        for (i, &le) in PROBE_DURATION_BUCKETS.iter().enumerate() {
-            if secs <= le {
-                self.bucket_counts[i] += 1;
-            }
-        }
-        self.duration_sum_secs += secs;
-        self.duration_count += 1;
+        self.duration_histogram.observe(secs);
     }
 
     pub(crate) fn record_cache_hit(&mut self) {
@@ -77,6 +89,19 @@ impl ProbeMetrics {
         if !self.evaluated {
             return None;
         }
+        let mut histogram_metric = self.duration_histogram.metric();
+        let mut probe_label = LabelPair::default();
+        probe_label.set_name("probe".to_string());
+        probe_label.set_value(probe.to_string());
+
+        let mut tier_label = LabelPair::default();
+        tier_label.set_name("tier".to_string());
+        tier_label.set_value(tier.to_string());
+
+        let mut labels = vec![probe_label, tier_label];
+        labels.sort();
+        histogram_metric.set_label(labels);
+
         Some(ProbeMetricSnapshot {
             tier: tier.to_string(),
             probe: probe.to_string(),
@@ -88,9 +113,7 @@ impl ProbeMetrics {
             checks_timeout: self.checks_timeout,
             cache_enabled: self.cache_enabled,
             cache_hits: self.cache_hits,
-            bucket_counts: self.bucket_counts,
-            duration_sum_secs: self.duration_sum_secs,
-            duration_count: self.duration_count,
+            histogram_metric,
         })
     }
 }
@@ -108,151 +131,138 @@ pub(crate) struct ProbeMetricSnapshot {
     pub checks_timeout: u64,
     pub cache_enabled: bool,
     pub cache_hits: u64,
-    pub bucket_counts: [u64; 11],
-    pub duration_sum_secs: f64,
-    pub duration_count: u64,
+    pub histogram_metric: prometheus::proto::Metric,
 }
 
-/// Escape a Prometheus label value per the text exposition format specification.
-pub(crate) fn escape_label_value(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            other => escaped.push(other),
-        }
+/// Collector bridging snapshotted per-probe [`prometheus::Histogram`] metrics into a [`Registry`].
+struct ProbeDurationCollector {
+    desc: Desc,
+    metrics: Vec<prometheus::proto::Metric>,
+}
+
+impl ProbeDurationCollector {
+    fn new(snapshots: &[ProbeMetricSnapshot]) -> Result<Self, prometheus::Error> {
+        let desc = Desc::new(
+            PROBE_DURATION_NAME.to_string(),
+            PROBE_DURATION_HELP.to_string(),
+            vec!["tier".to_string(), "probe".to_string()],
+            std::collections::HashMap::new(),
+        )?;
+        let metrics = snapshots
+            .iter()
+            .map(|snap| snap.histogram_metric.clone())
+            .collect();
+        Ok(Self { desc, metrics })
     }
-    escaped
 }
 
-/// Format HaMS built-in drain and probe metrics in Prometheus 0.0.4 text exposition format.
+impl Collector for ProbeDurationCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let mut family = MetricFamily::default();
+        family.set_name(PROBE_DURATION_NAME.to_string());
+        family.set_help(PROBE_DURATION_HELP.to_string());
+        family.set_field_type(MetricType::HISTOGRAM);
+        family.set_metric(self.metrics.clone());
+        vec![family]
+    }
+}
+
+/// Format HaMS built-in drain, probe, and secret watcher metrics in Prometheus 0.0.4 text
+/// exposition format using [`prometheus::Registry`] and [`prometheus::TextEncoder`].
 pub(crate) fn format_prometheus_metrics(
     draining: bool,
     snapshots: &[ProbeMetricSnapshot],
-) -> String {
-    let mut out = String::with_capacity(512 + snapshots.len() * 512);
+    watcher_snapshots: &[WatcherMetricsSnapshot],
+) -> Result<String, HamsError> {
+    let registry = Registry::new();
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_draining Whether HaMS is currently in graceful traffic-drain state (1 = draining, 0 = active)"
-    );
-    let _ = writeln!(out, "# TYPE hams_draining gauge");
-    let _ = writeln!(out, "hams_draining {}", u8::from(draining));
+    let draining_gauge = IntGauge::new(
+        "hams_draining",
+        "Whether HaMS is currently in graceful traffic-drain state (1 = draining, 0 = active)",
+    )?;
+    draining_gauge.set(i64::from(draining));
+    registry.register(Box::new(draining_gauge))?;
 
-    if snapshots.is_empty() {
-        return out;
-    }
+    if !snapshots.is_empty() {
+        let probe_status = IntGaugeVec::new(
+            Opts::new(
+                "hams_probe_status",
+                "Latest health check status per probe (1 = healthy, 0 = unhealthy)",
+            ),
+            &["tier", "probe"],
+        )?;
+        let probe_checks = IntCounterVec::new(
+            Opts::new(
+                "hams_probe_checks_total",
+                "Total live probe evaluations by tier, probe, and outcome",
+            ),
+            &["tier", "probe", "result"],
+        )?;
+        let probe_cache_hits = IntCounterVec::new(
+            Opts::new(
+                "hams_probe_cache_hits_total",
+                "Total probe checks served from TTL cache without invoking the probe",
+            ),
+            &["tier", "probe"],
+        )?;
+        let probe_last_duration = GaugeVec::new(
+            Opts::new(
+                "hams_probe_last_duration_seconds",
+                "Duration in seconds of the most recent live probe evaluation",
+            ),
+            &["tier", "probe"],
+        )?;
 
-    let mut sorted: Vec<&ProbeMetricSnapshot> = snapshots.iter().collect();
-    sorted.sort_by(|a, b| (&a.tier, &a.probe).cmp(&(&b.tier, &b.probe)));
+        for snap in snapshots {
+            probe_status
+                .get_metric_with_label_values(&[snap.tier.as_str(), snap.probe.as_str()])?
+                .set(i64::from(snap.last_valid));
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_probe_status Latest health check status per probe (1 = healthy, 0 = unhealthy)"
-    );
-    let _ = writeln!(out, "# TYPE hams_probe_status gauge");
-    for snap in &sorted {
-        let tier = escape_label_value(&snap.tier);
-        let probe = escape_label_value(&snap.probe);
-        let _ = writeln!(
-            out,
-            "hams_probe_status{{tier=\"{tier}\",probe=\"{probe}\"}} {}",
-            u8::from(snap.last_valid)
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP hams_probe_checks_total Total live probe evaluations by tier, probe, and outcome"
-    );
-    let _ = writeln!(out, "# TYPE hams_probe_checks_total counter");
-    for snap in &sorted {
-        let tier = escape_label_value(&snap.tier);
-        let probe = escape_label_value(&snap.probe);
-        for (result_label, count) in [
-            ("pass", snap.checks_pass),
-            ("fail", snap.checks_fail),
-            ("error", snap.checks_error),
-            ("timeout", snap.checks_timeout),
-        ] {
-            if count > 0 {
-                let _ = writeln!(
-                    out,
-                    "hams_probe_checks_total{{tier=\"{tier}\",probe=\"{probe}\",result=\"{result_label}\"}} {count}"
-                );
+            for (result_label, count) in [
+                ("pass", snap.checks_pass),
+                ("fail", snap.checks_fail),
+                ("error", snap.checks_error),
+                ("timeout", snap.checks_timeout),
+            ] {
+                if count > 0 {
+                    probe_checks
+                        .get_metric_with_label_values(&[
+                            snap.tier.as_str(),
+                            snap.probe.as_str(),
+                            result_label,
+                        ])?
+                        .inc_by(count);
+                }
             }
-        }
-    }
 
-    if sorted.iter().any(|s| s.cache_enabled || s.cache_hits > 0) {
-        let _ = writeln!(
-            out,
-            "# HELP hams_probe_cache_hits_total Total probe checks served from TTL cache without invoking the probe"
-        );
-        let _ = writeln!(out, "# TYPE hams_probe_cache_hits_total counter");
-        for snap in &sorted {
             if snap.cache_enabled || snap.cache_hits > 0 {
-                let tier = escape_label_value(&snap.tier);
-                let probe = escape_label_value(&snap.probe);
-                let _ = writeln!(
-                    out,
-                    "hams_probe_cache_hits_total{{tier=\"{tier}\",probe=\"{probe}\"}} {}",
-                    snap.cache_hits
-                );
+                probe_cache_hits
+                    .get_metric_with_label_values(&[snap.tier.as_str(), snap.probe.as_str()])?
+                    .inc_by(snap.cache_hits);
             }
+
+            probe_last_duration
+                .get_metric_with_label_values(&[snap.tier.as_str(), snap.probe.as_str()])?
+                .set(snap.last_duration_secs);
         }
+
+        registry.register(Box::new(probe_status))?;
+        registry.register(Box::new(probe_checks))?;
+        registry.register(Box::new(probe_cache_hits))?;
+        registry.register(Box::new(probe_last_duration))?;
+        registry.register(Box::new(ProbeDurationCollector::new(snapshots)?))?;
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_probe_duration_seconds Histogram of live probe evaluation latency in seconds"
-    );
-    let _ = writeln!(out, "# TYPE hams_probe_duration_seconds histogram");
-    for snap in &sorted {
-        let tier = escape_label_value(&snap.tier);
-        let probe = escape_label_value(&snap.probe);
-        for (idx, le_label) in PROBE_DURATION_BUCKET_LABELS.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "hams_probe_duration_seconds_bucket{{tier=\"{tier}\",probe=\"{probe}\",le=\"{le_label}\"}} {}",
-                snap.bucket_counts[idx]
-            );
-        }
-        let _ = writeln!(
-            out,
-            "hams_probe_duration_seconds_bucket{{tier=\"{tier}\",probe=\"{probe}\",le=\"+Inf\"}} {}",
-            snap.duration_count
-        );
-        let _ = writeln!(
-            out,
-            "hams_probe_duration_seconds_sum{{tier=\"{tier}\",probe=\"{probe}\"}} {:.9}",
-            snap.duration_sum_secs
-        );
-        let _ = writeln!(
-            out,
-            "hams_probe_duration_seconds_count{{tier=\"{tier}\",probe=\"{probe}\"}} {}",
-            snap.duration_count
-        );
+    if !watcher_snapshots.is_empty() {
+        crate::watcher::register_watcher_metrics(&registry, watcher_snapshots)?;
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP hams_probe_last_duration_seconds Duration in seconds of the most recent live probe evaluation"
-    );
-    let _ = writeln!(out, "# TYPE hams_probe_last_duration_seconds gauge");
-    for snap in &sorted {
-        let tier = escape_label_value(&snap.tier);
-        let probe = escape_label_value(&snap.probe);
-        let _ = writeln!(
-            out,
-            "hams_probe_last_duration_seconds{{tier=\"{tier}\",probe=\"{probe}\"}} {:.9}",
-            snap.last_duration_secs
-        );
-    }
-
-    out
+    let families = registry.gather();
+    Ok(TextEncoder::new().encode_to_string(&families)?)
 }
 
 /// Merge HaMS built-in Prometheus text with optional host callback output using clean newline separation.
@@ -277,18 +287,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_escape_label_value() {
-        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
-        assert_eq!(escape_label_value("simple_probe-1"), "simple_probe-1");
-    }
-
-    #[test]
     fn test_format_empty_snapshots_only_emits_draining() {
-        let active = format_prometheus_metrics(false, &[]);
+        let active = format_prometheus_metrics(false, &[], &[]).unwrap();
         assert!(active.contains("# TYPE hams_draining gauge\nhams_draining 0\n"));
         assert!(!active.contains("hams_probe_status"));
 
-        let draining = format_prometheus_metrics(true, &[]);
+        let draining = format_prometheus_metrics(true, &[], &[]).unwrap();
         assert!(draining.contains("hams_draining 1\n"));
     }
 
@@ -306,45 +310,39 @@ mod tests {
         let snap_ready = m_ready.snapshot("ready", "db\"1").unwrap();
         let snap_alive = m_alive.snapshot("alive", "mem\\check").unwrap();
 
-        // Pass unsorted slice; formatter must sort deterministically by (tier, probe).
-        let text = format_prometheus_metrics(false, &[snap_ready, snap_alive]);
+        let text = format_prometheus_metrics(false, &[snap_ready, snap_alive], &[]).unwrap();
 
-        let alive_pos = text
-            .find("hams_probe_status{tier=\"alive\",probe=\"mem\\\\check\"} 1")
-            .unwrap();
-        let ready_pos = text
-            .find("hams_probe_status{tier=\"ready\",probe=\"db\\\"1\"} 0")
-            .unwrap();
-        assert!(alive_pos < ready_pos);
+        assert!(text.contains("hams_probe_status{probe=\"mem\\\\check\",tier=\"alive\"} 1\n"));
+        assert!(text.contains("hams_probe_status{probe=\"db\\\"1\",tier=\"ready\"} 0\n"));
 
         assert!(text.contains(
-            "hams_probe_checks_total{tier=\"ready\",probe=\"db\\\"1\",result=\"pass\"} 1\n"
+            "hams_probe_checks_total{probe=\"db\\\"1\",result=\"pass\",tier=\"ready\"} 1\n"
         ));
         assert!(text.contains(
-            "hams_probe_checks_total{tier=\"ready\",probe=\"db\\\"1\",result=\"timeout\"} 1\n"
+            "hams_probe_checks_total{probe=\"db\\\"1\",result=\"timeout\",tier=\"ready\"} 1\n"
         ));
         assert!(!text.contains("result=\"fail\""));
-        assert!(text.contains("hams_probe_cache_hits_total{tier=\"ready\",probe=\"db\\\"1\"} 2\n"));
+        assert!(text.contains("hams_probe_cache_hits_total{probe=\"db\\\"1\",tier=\"ready\"} 2\n"));
 
         // 2ms fits in >=0.005; 75ms fits in >=0.1 -> cumulative buckets: 0.001=0, 0.005=1, 0.05=1, 0.1=2, +Inf=2
         assert!(text.contains(
-            "hams_probe_duration_seconds_bucket{tier=\"ready\",probe=\"db\\\"1\",le=\"0.001\"} 0\n"
+            "hams_probe_duration_seconds_bucket{probe=\"db\\\"1\",tier=\"ready\",le=\"0.001\"} 0\n"
         ));
         assert!(text.contains(
-            "hams_probe_duration_seconds_bucket{tier=\"ready\",probe=\"db\\\"1\",le=\"0.005\"} 1\n"
+            "hams_probe_duration_seconds_bucket{probe=\"db\\\"1\",tier=\"ready\",le=\"0.005\"} 1\n"
         ));
         assert!(text.contains(
-            "hams_probe_duration_seconds_bucket{tier=\"ready\",probe=\"db\\\"1\",le=\"0.05\"} 1\n"
+            "hams_probe_duration_seconds_bucket{probe=\"db\\\"1\",tier=\"ready\",le=\"0.05\"} 1\n"
         ));
         assert!(text.contains(
-            "hams_probe_duration_seconds_bucket{tier=\"ready\",probe=\"db\\\"1\",le=\"0.1\"} 2\n"
+            "hams_probe_duration_seconds_bucket{probe=\"db\\\"1\",tier=\"ready\",le=\"0.1\"} 2\n"
         ));
         assert!(text.contains(
-            "hams_probe_duration_seconds_bucket{tier=\"ready\",probe=\"db\\\"1\",le=\"+Inf\"} 2\n"
+            "hams_probe_duration_seconds_bucket{probe=\"db\\\"1\",tier=\"ready\",le=\"+Inf\"} 2\n"
         ));
         assert!(
             text.contains(
-                "hams_probe_duration_seconds_count{tier=\"ready\",probe=\"db\\\"1\"} 2\n"
+                "hams_probe_duration_seconds_count{probe=\"db\\\"1\",tier=\"ready\"} 2\n"
             )
         );
         assert!(text.ends_with('\n'));

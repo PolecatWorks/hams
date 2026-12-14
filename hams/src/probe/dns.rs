@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use ffi_helpers::catch_panic;
 use libc::c_char;
-use log::info;
 use std::ffi::CStr;
 use std::time::SystemTime;
+use tracing::info;
 
 use super::{AsyncHealthProbe, BoxedHealthProbe};
 use crate::error::HamsError;

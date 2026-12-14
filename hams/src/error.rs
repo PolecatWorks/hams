@@ -127,6 +127,9 @@ pub enum HamsError {
     /// Secret directory watcher error
     #[error(transparent)]
     Watcher(#[from] crate::watcher::WatcherError),
+    /// Prometheus metrics registration or encoding error
+    #[error("Prometheus metrics error: {0}")]
+    Metrics(#[from] prometheus::Error),
     /// An error with unknown source
     #[error("Unknown error")]
     Unknown,

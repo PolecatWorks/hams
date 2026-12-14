@@ -148,7 +148,7 @@ class HelloTest {
                 "expected hams_draining 0 in metrics, got: ${metricsResp.body()}",
             )
             assertTrue(
-                metricsResp.body().contains("hams_probe_status{tier=\"alive\",probe=\"kotlin_custom\"} 1"),
+                metricsResp.body().contains("hams_probe_status{probe=\"kotlin_custom\",tier=\"alive\"} 1"),
                 "expected hams_probe_status for kotlin_custom, got: ${metricsResp.body()}",
             )
             assertTrue(

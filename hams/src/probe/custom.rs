@@ -3,11 +3,11 @@
 use async_trait::async_trait;
 use ffi_helpers::catch_panic;
 use libc::{c_char, c_void};
-use log::info;
 use std::ffi::CStr;
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
+use tracing::info;
 
 use crate::error::HamsError;
 
