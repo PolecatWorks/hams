@@ -98,6 +98,10 @@ impl IntoResponse for HamsError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Unknown Error Code: {i}"),
             ),
+            HamsError::Watcher(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Watcher Error: {e}"),
+            ),
         };
 
         (code, Json(message)).into_response()

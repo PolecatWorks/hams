@@ -28,3 +28,4 @@ Name new spec files sequentially as `NN-<short-kebab-title>-spec.md` (starting a
 *   [09. Slim Dependencies, Axum HTTP Migration, Enforced CI Quality Gates, Relocatable `hams.pc`, & Release Packaging](./09-slim-deps-axum-ci-gates-and-packaging-spec.md) - `complete`
 *   [10. Build-Once Container Promotion (`tree-<HASH>`), Unified Workspace Versioning, Strategy 2 Auto-Tag Release Flow, & GHCR Retention](./10-build-once-promote-ci-and-workspace-versioning-spec.md) - `complete`
 *   [11. Checkout-Free `gh release` Repository Targeting Fix, `v0.3.0` Release Publication, & Top-Level `README.md` Modernization](./11-release-repo-flag-and-readme-refresh-spec.md) - `complete`
+*   [12. Kubernetes-Aware Secret Directory Watcher (`hams::watcher`) & Built-In Metrics Integration](./12-secret-watcher-spec.md) - `complete`

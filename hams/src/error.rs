@@ -124,6 +124,9 @@ pub enum HamsError {
     /// A Nul was found on FFI pointer
     #[error("NulError from FFI pointer")]
     NulError(#[from] NulError),
+    /// Secret directory watcher error
+    #[error(transparent)]
+    Watcher(#[from] crate::watcher::WatcherError),
     /// An error with unknown source
     #[error("Unknown error")]
     Unknown,

@@ -1,7 +1,7 @@
 mod check;
 /// Configuration structures and defaults for HaMS and probe policies
 pub mod config;
-mod metrics;
+pub(crate) mod metrics;
 mod webservice;
 
 use std::{
@@ -99,6 +99,9 @@ pub struct Hams {
 
     /// Callback to be called on prometheus
     pub(crate) prometheus_cb: Arc<Mutex<Option<PrometheusFn>>>,
+
+    /// Registered secret directory watchers supervised by HaMS
+    pub(crate) secret_watchers: Arc<Mutex<Vec<crate::watcher::SecretWatcher>>>,
 }
 
 impl Hams {
@@ -137,6 +140,7 @@ impl Hams {
 
             shutdown_cb: Arc::new(Mutex::new(None)),
             prometheus_cb: Arc::new(Mutex::new(None)),
+            secret_watchers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -220,6 +224,22 @@ impl Hams {
 
         *self.prometheus_cb.lock()? = None;
         Ok(())
+    }
+
+    /// Register a [`crate::watcher::SecretWatcher`] to run under HaMS lifecycle supervision and
+    /// automatically export `hams_secret_watcher_*` Prometheus metrics on `/hams/metrics`.
+    ///
+    /// Must be called before [`Hams::start`].
+    pub fn register_secret_watcher(
+        &mut self,
+        watcher: crate::watcher::SecretWatcher,
+    ) -> Result<crate::watcher::SecretWatcherHandle, HamsError> {
+        if !self.cancellation_token.is_cancelled() {
+            return Err(HamsError::AlreadyRunning);
+        }
+        let handle = watcher.handle();
+        self.secret_watchers.lock()?.push(watcher);
+        Ok(handle)
     }
 
     /// Insert a probe task executed with retries/timeouts during startup.
@@ -422,12 +442,21 @@ impl Hams {
         self.startup.remove_by_name(name)
     }
 
-    /// Render built-in Prometheus 0.0.4 metrics across `alive`, `ready`, and `startup` tiers plus `hams_draining`.
+    /// Render built-in Prometheus 0.0.4 metrics across `alive`, `ready`, and `startup` tiers,
+    /// `hams_draining`, and any registered [`crate::watcher::SecretWatcher`] instances.
     pub fn render_builtin_metrics(&self) -> String {
         let mut snapshots = self.alive.metric_snapshots();
         snapshots.extend(self.ready.metric_snapshots());
         snapshots.extend(self.startup.metric_snapshots());
-        metrics::format_prometheus_metrics(self.is_draining(), &snapshots)
+        let mut out = metrics::format_prometheus_metrics(self.is_draining(), &snapshots);
+        if let Ok(watchers) = self.secret_watchers.lock() {
+            let watcher_snapshots: Vec<_> = watchers
+                .iter()
+                .map(|watcher| watcher.handle().metrics())
+                .collect();
+            out.push_str(&crate::watcher::format_watcher_metrics(&watcher_snapshots));
+        }
+        out
     }
 
     pub(crate) fn merge_metrics(&self, host: Option<&str>) -> String {
@@ -599,6 +628,21 @@ impl Hams {
         };
         info!("registered signal handlers: INT, TERM, QUIT, HUP");
 
+        let watcher_handles: Vec<tokio::task::JoinHandle<()>> = {
+            let watchers = self.secret_watchers.lock()?.clone();
+            watchers
+                .into_iter()
+                .map(|watcher| {
+                    let watcher_ct = ct.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = watcher.run(watcher_ct).await {
+                            error!("SecretWatcher exited with error: {err}");
+                        }
+                    })
+                })
+                .collect()
+        };
+
         // Unblock Hams::start() now that startup gates passed, listener is bound, and signals are armed.
         let _ = startup_tx.send(Ok(bound_addr));
 
@@ -647,6 +691,12 @@ impl Hams {
 
         if !webservice_completed {
             let _ = hams_webservice.await;
+        }
+
+        for handle in watcher_handles {
+            if let Err(err) = handle.await {
+                error!("SecretWatcher task join error during shutdown: {err}");
+            }
         }
 
         // Ensure host shutdown callback has fired at most once even on direct stop().

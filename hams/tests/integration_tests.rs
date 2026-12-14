@@ -1151,3 +1151,147 @@ async fn test_ffi_insert_with_options_timeout_and_cache() {
         assert_eq!(hams::hams_free(h), 1);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_secret_watcher_integrated_with_hams_and_metrics() {
+    use hams::error::HamsError;
+    use hams::watcher::{SecretWatcher, SecretWatcherConfig};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    let secrets_dir = tempdir().expect("create temp secrets dir");
+    let v1 = secrets_dir.path().join("..2026_12_12_v1");
+    fs::create_dir_all(v1.join("persistence/db/connection")).unwrap();
+    fs::write(
+        v1.join("persistence/db/connection/password"),
+        "SUPER_SECRET_OLD",
+    )
+    .unwrap();
+    symlink("..2026_12_12_v1", secrets_dir.path().join("..data")).unwrap();
+    symlink("..data/persistence", secrets_dir.path().join("persistence")).unwrap();
+
+    let config = HamsConfig {
+        name: "watcher_integration_test".to_string(),
+        version: "0.3.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+
+    let watcher = SecretWatcher::new(SecretWatcherConfig {
+        name: "db-secrets".to_string(),
+        watch_dir: secrets_dir.path().to_path_buf(),
+        debounce: Duration::from_millis(50),
+        poll_interval: Duration::from_secs(30),
+        max_walk_depth: 8,
+        transient_retry_delay: Duration::from_millis(50),
+    })
+    .expect("SecretWatcher::new should succeed");
+
+    let mut hams = Hams::new(config);
+    hams.register_prometheus_closure(|| "custom_app_metric 7\n".to_string())
+        .expect("register prometheus closure");
+    let handle = hams
+        .register_secret_watcher(watcher.clone())
+        .expect("register_secret_watcher before start");
+    let mut rx = handle.subscribe();
+
+    hams.start().expect("Failed to start HaMS");
+    let port = hams.bound_port().expect("HaMS should report bound port");
+
+    // Registering a watcher while HaMS is already running must fail with AlreadyRunning
+    assert!(matches!(
+        hams.register_secret_watcher(watcher),
+        Err(HamsError::AlreadyRunning)
+    ));
+
+    // Give the OS notify watch a brief moment to arm before triggering atomic swap
+    sleep(Duration::from_millis(80)).await;
+
+    // Simulate kubelet atomic `..data` symlink swap
+    let v2 = secrets_dir.path().join("..2026_12_12_v2");
+    fs::create_dir_all(v2.join("persistence/db/connection")).unwrap();
+    fs::write(
+        v2.join("persistence/db/connection/password"),
+        "SUPER_SECRET_NEW",
+    )
+    .unwrap();
+    let tmp_link = secrets_dir.path().join("..data_tmp");
+    symlink("..2026_12_12_v2", &tmp_link).unwrap();
+    fs::rename(&tmp_link, secrets_dir.path().join("..data")).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), rx.changed())
+        .await
+        .expect("HaMS-supervised watcher should detect ..data swap")
+        .expect("watch channel open");
+    assert_eq!(rx.borrow().generation, 1);
+
+    handle.record_reload_result(Ok(()));
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .expect("GET /hams/metrics");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body = resp.text().await.expect("metrics body");
+
+    assert!(body.contains("hams_draining 0"));
+    assert!(body.contains("custom_app_metric 7"));
+    assert!(body.contains("hams_secret_watcher_generation{watcher=\"db-secrets\"} 1"));
+    assert!(body.contains("hams_secret_watcher_changes_total{watcher=\"db-secrets\"} 1"));
+    assert!(body.contains(
+        "hams_secret_watcher_reloads_total{watcher=\"db-secrets\",status=\"success\"} 1"
+    ));
+    assert!(body.contains("hams_secret_watcher_last_reload_ok{watcher=\"db-secrets\"} 1"));
+    assert!(!body.contains("SUPER_SECRET_OLD"));
+    assert!(!body.contains("SUPER_SECRET_NEW"));
+
+    hams.stop().expect("Failed to stop HaMS cleanly");
+}
+
+#[tokio::test]
+async fn test_secret_watcher_metrics_without_custom_prometheus_callback() {
+    use hams::watcher::{SecretWatcher, SecretWatcherConfig};
+    use std::fs;
+    use tempfile::tempdir;
+
+    let secrets_dir = tempdir().expect("create temp dir");
+    fs::write(secrets_dir.path().join("token"), "abc").unwrap();
+
+    let config = HamsConfig {
+        name: "watcher_only_metrics".to_string(),
+        version: "0.3.0".to_string(),
+        address: "127.0.0.1:0".parse().unwrap(),
+    };
+
+    let watcher = SecretWatcher::new(SecretWatcherConfig {
+        name: "only-watcher".to_string(),
+        watch_dir: secrets_dir.path().to_path_buf(),
+        debounce: Duration::from_millis(50),
+        poll_interval: Duration::from_secs(30),
+        max_walk_depth: 8,
+        transient_retry_delay: Duration::from_millis(50),
+    })
+    .unwrap();
+    let mut hams = Hams::new(config);
+    hams.register_secret_watcher(watcher).unwrap();
+
+    hams.start().expect("start HaMS");
+    let port = hams.bound_port().expect("HaMS bound port");
+
+    let body = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/hams/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    assert!(body.contains("hams_draining 0"));
+    assert!(body.contains("hams_secret_watcher_generation{watcher=\"only-watcher\"} 0"));
+
+    hams.stop().expect("stop HaMS");
+}
