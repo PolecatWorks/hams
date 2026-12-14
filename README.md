@@ -148,6 +148,44 @@ HaMS exports built-in operational metrics out of the box—even when no host met
 | `hams_probe_cache_hits_total` | `counter` | `tier`, `probe` | Evaluations served from the single-flight TTL cache without hitting upstream dependencies. |
 | `hams_probe_duration_seconds` | `histogram` | `tier`, `probe`, `le` | Live evaluation latency histogram (`_bucket`, `_sum`, `_count`). |
 | `hams_probe_last_duration_seconds` | `gauge` | `tier`, `probe` | Duration in seconds of the most recent live probe check. |
+| `hams_secret_watcher_generation` | `gauge` | `watcher` | Latest observed secret snapshot generation (emitted per registered `SecretWatcher`). |
+| `hams_secret_watcher_changes_total` | `counter` | `watcher` | Total distinct secret directory content changes detected. |
+| `hams_secret_watcher_reloads_total` | `counter` | `watcher`, `status` | Consumer credential reload attempts partitioned by `status` (`success`, `failure`). |
+| `hams_secret_watcher_last_reload_ok` | `gauge` | `watcher` | Whether the last consumer reload succeeded (`1` ok, `0` failed). |
+| `hams_secret_watcher_last_reload_timestamp_seconds` | `gauge` | `watcher` | Unix timestamp (seconds) of the last consumer reload attempt. |
+
+### Secret File Watcher (`hams::watcher`)
+
+Rust services embedding `hams` directly can register a Kubernetes-aware [`SecretWatcher`](./hams/src/watcher/mod.rs) to monitor directory-mounted `Secret` / `projected` volumes (detecting atomic `..data` symlink swaps as well as local edits) with caller-configured debouncing, fallback polling, max walk depth, transient retry delay, and SHA-256 content diffing:
+
+```rust
+use std::path::PathBuf;
+use std::time::Duration;
+use hams::hams::{Hams, config::HamsConfig};
+use hams::watcher::{SecretWatcher, SecretWatcherConfig};
+
+let watcher = SecretWatcher::new(SecretWatcherConfig {
+    name: "db-secrets".to_string(),
+    watch_dir: PathBuf::from("/etc/app/secrets"),
+    debounce: Duration::from_millis(300),
+    poll_interval: Duration::from_secs(30),
+    max_walk_depth: 8,
+    transient_retry_delay: Duration::from_millis(50),
+})?;
+
+let mut hams = Hams::new(HamsConfig::default());
+let handle = hams.register_secret_watcher(watcher)?;
+let mut rx = handle.subscribe();
+hams.start()?;
+
+// Run network-heavy credential probes/swaps on your application's Tokio runtime:
+tokio::spawn(async move {
+    while rx.changed().await.is_ok() {
+        // Reload config, probe DB, call pool.set_connect_options(...), etc.
+        handle.record_reload_result(Ok(()));
+    }
+});
+```
 
 ---
 

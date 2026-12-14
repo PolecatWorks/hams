@@ -8,6 +8,8 @@ pub mod hams;
 /// This module provides the health probes
 pub mod probe;
 mod tokio_tools;
+/// Kubernetes-aware secret directory watcher with atomic `..data` symlink swap detection
+pub mod watcher;
 
 use crate::probe::BoxedHealthProbe;
 
