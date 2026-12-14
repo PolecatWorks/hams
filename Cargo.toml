@@ -8,6 +8,11 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+authors = ["Ben Greene <BenJGreene@gmail.com>"]
+
 [profile.dev]
 rpath = true
 

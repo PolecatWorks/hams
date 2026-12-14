@@ -1,51 +1,117 @@
 name: backend Docker
 
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
     branches: ["main"]
+  workflow_call:
+    inputs:
+      promote_tag:
+        description: "Optional release tag (e.g. v0.3.0) to promote onto :tree-<CONTENT_HASH>"
+        required: false
+        type: string
+        default: ""
 
 env:
-  # Use docker.io for Docker Hub if empty
   REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
   IMAGE_NAME: ${{ github.repository }}
 
 concurrency:
-  # This concurrency group ensures that only one job in the group runs at a time.
-  # If a new job is triggered, the previous one will be canceled.
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-publish-${{ github.ref }}-${{ inputs.promote_tag || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check-paths:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
-      backend: ${{ steps.filter.outputs.backend }}
+      promote_tag: ${{ steps.resolve.outputs.promote_tag }}
+      backend: ${{ steps.outcome.outputs.backend }}
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve promotion tag
+        id: resolve
+        env:
+          INPUT_PROMOTE_TAG: ${{ inputs.promote_tag }}
+        run: |
+          if [[ -n "${INPUT_PROMOTE_TAG}" ]]; then
+            echo "promote_tag=${INPUT_PROMOTE_TAG}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "promote_tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "promote_tag=" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dorny/paths-filter@v3
         id: filter
+        if: steps.resolve.outputs.promote_tag == ''
         with:
           filters: |
             backend:
               - 'Cargo.toml'
-              - 'Cargo.lock'
               - 'hams/**'
               - 'hamsrs/**'
               - 'ffi-log2/**'
               - 'Dockerfile'
               - '.github/workflows/docker-publish.yml'
+      - name: Determine backend execution
+        id: outcome
+        run: |
+          if [[ -n "${{ steps.resolve.outputs.promote_tag }}" ]] || [[ "${{ steps.filter.outputs.backend }}" == "true" ]]; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "backend=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  build:
+  check-image:
+    name: Check existing tree-<hash> image
     needs: check-paths
     if: needs.check-paths.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      exists: ${{ steps.inspect.outputs.exists }}
+      content_hash: ${{ steps.hash.outputs.content_hash }}
+      image_name: ${{ steps.hash.outputs.image_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute filtered Git tree content hash
+        id: hash
+        run: |
+          image_name="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          content_hash="$(git ls-tree -r HEAD -- Cargo.toml hams hamsrs ffi-log2 Dockerfile .github/workflows/docker-publish.yml | sha256sum | cut -c1-16)"
+          if [[ -z "${content_hash}" ]]; then
+            echo "Failed to compute CONTENT_HASH" >&2
+            exit 1
+          fi
+          echo "image_name=${image_name}" >> "$GITHUB_OUTPUT"
+          echo "content_hash=${content_hash}" >> "$GITHUB_OUTPUT"
+          echo "Computed CONTENT_HASH=${content_hash} for ${REGISTRY}/${image_name}"
+      - name: Log into registry ${{ env.REGISTRY }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Inspect manifest for :tree-${{ steps.hash.outputs.content_hash }}
+        id: inspect
+        run: |
+          image_ref="${REGISTRY}/${{ steps.hash.outputs.image_name }}:tree-${{ steps.hash.outputs.content_hash }}"
+          if docker manifest inspect "${image_ref}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Cache hit: ${image_ref} already exists in ${REGISTRY}; skipping multi-arch build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Cache miss: ${image_ref} not found; scheduling multi-arch build."
+          fi
+
+  build:
+    needs: [check-paths, check-image]
+    if: needs.check-paths.outputs.backend == 'true' && needs.check-image.outputs.exists != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -53,46 +119,28 @@ jobs:
           - linux/amd64
           - linux/arm64
 
-    # runs-on: ubuntu-latest
     runs-on: ${{ matrix.platform == 'linux/amd64' && 'ubuntu-24.04' || matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' }}
     name: ${{ matrix.platform }} Docker
     permissions:
       contents: read
       packages: write
-      # This is used to complete the identity challenge
-      # with sigstore/fulcio when running outside of PRs.
       id-token: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - &prepare_step
-        name: Prepare environment for current platform
-        # This step sets up the environment for the current platform being built.
-        # It replaces the '/' character in the platform name with '-' and sets it as an environment variable.
-        # This is useful for naming artifacts and other resources that cannot contain '/'.
-        # The environment variable PLATFORMS_PAIR will be used later in the workflow.
+      - name: Prepare environment for current platform
         id: prepare
         run: |
-          platform=${{ matrix.platform }}
-          repo_name="${{ github.repository }}"
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "IMAGE_NAME_LOWERCASE=$(echo "$repo_name" | tr '[:upper:]' '[:lower:]')/dev" >> $GITHUB_ENV
-          else
-            echo "IMAGE_NAME_LOWERCASE=$(echo "$repo_name" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
-          fi
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
 
-      # Set up BuildKit Docker container builder
-      # https://github.com/docker/setup-buildx-action
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
           platforms: ${{ matrix.platform }}
 
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
       - name: Log into registry ${{ env.REGISTRY }}
         uses: docker/login-action@v3
         with:
@@ -100,34 +148,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+          images: ${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}
 
-      # Build and push Docker image
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
+      - name: Build and push Docker image by digest
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWERCASE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           cache-from: |
-            type=gha,scope=${{ github.repository }}-${{ github.ref_name }}-${{ matrix.platform }}
+            type=registry,ref=${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}:buildcache-${{ env.PLATFORM_PAIR }}
             type=gha,scope=${{ github.repository }}-main-${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ github.repository }}-${{ github.ref_name }}-${{ matrix.platform }}
+          cache-to: |
+            type=registry,ref=${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}:buildcache-${{ env.PLATFORM_PAIR }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Export digest
         run: |
@@ -147,50 +187,21 @@ jobs:
     name: Merge Docker manifests
     runs-on: ubuntu-latest
     permissions:
-      attestations: write
-      actions: read
-      checks: read
       contents: read
-      deployments: none
-      id-token: write
-      issues: read
-      discussions: read
       packages: write
-      pages: none
-      pull-requests: read
-      repository-projects: read
-      security-events: read
-      statuses: read
+      id-token: write
     needs:
+      - check-paths
+      - check-image
       - build
+    if: needs.check-paths.outputs.backend == 'true' && needs.check-image.outputs.exists != 'true'
     steps:
-      - name: Prepare environment
-        run: |
-          repo_name="${{ github.repository }}"
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "IMAGE_NAME_LOWERCASE=$(echo "$repo_name" | tr '[:upper:]' '[:lower:]')/dev" >> $GITHUB_ENV
-          else
-            echo "IMAGE_NAME_LOWERCASE=$(echo "$repo_name" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
-          fi
-
       - name: Download digests
         uses: actions/download-artifact@v6
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
-
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWERCASE }}
-          annotations: |
-            type=org.opencontainers.image.description,value=${{ github.event.repository.description || 'No description provided' }}
-          tags: |
-            type=raw,value=main,enable=${{ github.ref_name == 'main' }}
-            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
-            type=sha,format=long
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -205,48 +216,182 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get execution timestamp with RFC3339 format
-        id: timestamp
-        run: |
-          echo "timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")" >> $GITHUB_OUTPUT
-
-      - name: Create manifest list and push
+      - name: Create multi-arch manifest list and push
         working-directory: /tmp/digests
         id: manifest-annotate
         continue-on-error: true
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}
+          CONTENT_HASH: ${{ needs.check-image.outputs.content_hash }}
+          PROMOTE_TAG: ${{ needs.check-paths.outputs.promote_tag }}
+          REPO_DESC: ${{ github.event.repository.description }}
         run: |
+          TAG_ARGS=(-t "${IMAGE_REF}:tree-${CONTENT_HASH}")
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG_ARGS+=(
+              -t "${IMAGE_REF}:main"
+              -t "${IMAGE_REF}:latest"
+              -t "${IMAGE_REF}:sha-${GITHUB_SHA}"
+            )
+          fi
+          if [[ -n "${PROMOTE_TAG}" ]]; then
+            TAG_ARGS+=(-t "${IMAGE_REF}:${PROMOTE_TAG}")
+            if [[ "${PROMOTE_TAG}" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              TAG_ARGS+=(-t "${IMAGE_REF}:v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            fi
+          fi
+          DIGEST_REFS=()
+          for d in *; do
+            DIGEST_REFS+=("${IMAGE_REF}@sha256:${d}")
+          done
+          TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DESC="${REPO_DESC:-HaMS (Health and Monitoring System) C-ABI shared library}"
           docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            --annotation='index:org.opencontainers.image.description=${{ github.event.repository.description }}' \
-            --annotation='index:org.opencontainers.image.created=${{ steps.timestamp.outputs.timestamp }}' \
-            --annotation='index:org.opencontainers.image.url=${{ github.event.repository.url }}' \
-            --annotation='index:org.opencontainers.image.source=${{ github.event.repository.url }}' \
-            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWERCASE }}@sha256:%s ' *)
+            "${TAG_ARGS[@]}" \
+            --annotation="index:org.opencontainers.image.description=${DESC}" \
+            --annotation="index:org.opencontainers.image.created=${TIMESTAMP}" \
+            --annotation="index:org.opencontainers.image.url=${REPO_URL}" \
+            --annotation="index:org.opencontainers.image.source=${REPO_URL}" \
+            "${DIGEST_REFS[@]}"
 
-      - name: Create manifest list and push without annotations
+      - name: Create multi-arch manifest list and push without annotations
         if: steps.manifest-annotate.outcome == 'failure'
         working-directory: /tmp/digests
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}
+          CONTENT_HASH: ${{ needs.check-image.outputs.content_hash }}
+          PROMOTE_TAG: ${{ needs.check-paths.outputs.promote_tag }}
         run: |
-          docker buildx imagetools create  $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWERCASE }}@sha256:%s ' *)
+          TAG_ARGS=(-t "${IMAGE_REF}:tree-${CONTENT_HASH}")
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG_ARGS+=(
+              -t "${IMAGE_REF}:main"
+              -t "${IMAGE_REF}:latest"
+              -t "${IMAGE_REF}:sha-${GITHUB_SHA}"
+            )
+          fi
+          if [[ -n "${PROMOTE_TAG}" ]]; then
+            TAG_ARGS+=(-t "${IMAGE_REF}:${PROMOTE_TAG}")
+            if [[ "${PROMOTE_TAG}" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              TAG_ARGS+=(-t "${IMAGE_REF}:v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            fi
+          fi
+          DIGEST_REFS=()
+          for d in *; do
+            DIGEST_REFS+=("${IMAGE_REF}@sha256:${d}")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
 
-      - name: Inspect image
-        id: inspect
+      - name: Inspect merged tree manifest
         run: |
-          docker buildx imagetools inspect '${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWERCASE }}:${{ steps.meta.outputs.version }}'
+          docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}:tree-${{ needs.check-image.outputs.content_hash }}"
+
+  retag:
+    name: Promote existing image tags
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    needs:
+      - check-paths
+      - check-image
+    if: >-
+      needs.check-paths.outputs.backend == 'true' &&
+      needs.check-image.outputs.exists == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.check-paths.outputs.promote_tag != '')
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            network=host
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote tags from :tree-${{ needs.check-image.outputs.content_hash }}
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ needs.check-image.outputs.image_name }}
+          CONTENT_HASH: ${{ needs.check-image.outputs.content_hash }}
+          PROMOTE_TAG: ${{ needs.check-paths.outputs.promote_tag }}
+        run: |
+          SOURCE_IMAGE="${IMAGE_REF}:tree-${CONTENT_HASH}"
+          TAG_ARGS=()
+          INSPECT_TARGET=""
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG_ARGS+=(
+              -t "${IMAGE_REF}:main"
+              -t "${IMAGE_REF}:latest"
+              -t "${IMAGE_REF}:sha-${GITHUB_SHA}"
+            )
+            INSPECT_TARGET="${IMAGE_REF}:sha-${GITHUB_SHA}"
+          fi
+          if [[ -n "${PROMOTE_TAG}" ]]; then
+            TAG_ARGS+=(-t "${IMAGE_REF}:${PROMOTE_TAG}")
+            if [[ "${PROMOTE_TAG}" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              TAG_ARGS+=(-t "${IMAGE_REF}:v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            fi
+            INSPECT_TARGET="${IMAGE_REF}:${PROMOTE_TAG}"
+          fi
+          echo "Promoting ${SOURCE_IMAGE} -> ${TAG_ARGS[*]}"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCE_IMAGE}"
+          docker buildx imagetools inspect "${INSPECT_TARGET}"
 
   ci-success:
     name: CI Success
-    needs: [check-paths, merge]
+    needs: [check-paths, check-image, merge, retag]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check Status
+        env:
+          CHECK_PATHS_RESULT: ${{ needs.check-paths.result }}
+          BACKEND_CHANGED: ${{ needs.check-paths.outputs.backend }}
+          PROMOTE_TAG: ${{ needs.check-paths.outputs.promote_tag }}
+          CHECK_IMAGE_RESULT: ${{ needs.check-image.result }}
+          IMAGE_EXISTS: ${{ needs.check-image.outputs.exists }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+          RETAG_RESULT: ${{ needs.retag.result }}
         run: |
-          if [[ "${{ needs.check-paths.outputs.backend }}" == 'true' ]]; then
-            if [[ "${{ needs.merge.result }}" != 'success' ]]; then
-               echo "Build/Merge failed!"
-               exit 1
-            fi
+          if [[ "${CHECK_PATHS_RESULT}" != "success" ]]; then
+            echo "check-paths failed (${CHECK_PATHS_RESULT})" >&2
+            exit 1
           fi
-          echo "Success!"
+
+          if [[ "${BACKEND_CHANGED}" != "true" ]]; then
+            echo "No core container inputs changed; container pipeline skipped cleanly."
+            exit 0
+          fi
+
+          if [[ "${CHECK_IMAGE_RESULT}" != "success" ]]; then
+            echo "check-image failed (${CHECK_IMAGE_RESULT})" >&2
+            exit 1
+          fi
+
+          if [[ "${IMAGE_EXISTS}" != "true" ]]; then
+            if [[ "${MERGE_RESULT}" != "success" ]]; then
+              echo "Multi-arch build/merge failed (${MERGE_RESULT})" >&2
+              exit 1
+            fi
+            echo "Multi-arch image built and merged cleanly."
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]] || [[ -n "${PROMOTE_TAG}" ]]; then
+            if [[ "${RETAG_RESULT}" != "success" ]]; then
+              echo "Image tag promotion failed (${RETAG_RESULT})" >&2
+              exit 1
+            fi
+            echo "Existing :tree-<hash> image promoted cleanly with zero rebuild."
+            exit 0
+          fi
+
+          echo "Existing :tree-<hash> image verified on pull request; zero rebuild required."

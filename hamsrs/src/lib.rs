@@ -34,3 +34,13 @@ pub fn hams_logger_init(param: LogParam) -> Result<(), HamsError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_version_matches_libhams_ffi_version() {
+        assert_eq!(hams_version(), format!("hams:{VERSION}"));
+    }
+}

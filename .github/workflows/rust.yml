@@ -13,12 +13,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Cache build artifacts
-      uses: actions/cache@v4
-      with:
-        path: |
-          **/target
-        key: cache-rust-target-${{ hashFiles('**/Cargo.toml', 'Cargo.lock') }}
+    - name: Cache Rust build artifacts
+      uses: Swatinem/rust-cache@v2
+    - name: Validate release and version scripts
+      run: bash -n scripts/package-release.sh scripts/bump-version.sh
     - name: Enforce rustfmt formatting
       run: cargo fmt --all -- --check
     - name: Build SO and stage SDK artifacts

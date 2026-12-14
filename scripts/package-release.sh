@@ -4,11 +4,31 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DEFAULT_VERSION="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${REPO_ROOT}/hams/Cargo.toml" | head -n1)"
+read_workspace_version() {
+    awk '
+        /^\[workspace\.package\]/ { in_sec = 1; next }
+        /^\[/ { in_sec = 0 }
+        in_sec && /^version[[:space:]]*=/ {
+            sub(/^[^"]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ' "${REPO_ROOT}/Cargo.toml"
+}
+
+WORKSPACE_VERSION="$(read_workspace_version)"
+if [[ -z "${WORKSPACE_VERSION}" ]]; then
+    echo "Failed to read [workspace.package] version from ${REPO_ROOT}/Cargo.toml" >&2
+    exit 1
+fi
+
+DEFAULT_VERSION="v${WORKSPACE_VERSION}"
 VERSION="${DEFAULT_VERSION}"
 PLATFORM=""
 OUTPUT_DIR="dist"
 VERIFY=false
+CHECK_VERSION=false
 
 usage() {
     cat <<'EOF'
@@ -18,9 +38,10 @@ Build and package relocatable HaMS SDK release artifacts (shared library,
 C headers, and relocatable pkg-config metadata).
 
 Options:
-  --version <ver>      Release version tag/prefix (default: v<hams/Cargo.toml version>)
+  --version <ver>      Release version tag/prefix (default: v<workspace.package.version>)
   --platform <plat>    Target platform slug (linux-x86_64, linux-aarch64, macos-aarch64)
   --output-dir <dir>   Output directory for .tar.gz and .sha256 (default: dist)
+  --check-version      Assert --version matches v<workspace.package.version> in Cargo.toml
   --verify             Extract generated archive and run pkg-config + sample-c smoke test
   -h, --help           Show this help message
 EOF
@@ -40,6 +61,10 @@ while [[ $# -gt 0 ]]; do
             OUTPUT_DIR="${2:-}"
             shift 2
             ;;
+        --check-version)
+            CHECK_VERSION=true
+            shift
+            ;;
         --verify)
             VERIFY=true
             shift
@@ -55,6 +80,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${CHECK_VERSION}" == "true" ]] && [[ "${VERSION}" != "v${WORKSPACE_VERSION}" ]]; then
+    echo "Version mismatch: requested --version '${VERSION}' does not match Cargo.toml [workspace.package] version 'v${WORKSPACE_VERSION}'" >&2
+    exit 1
+fi
 
 detect_platform() {
     local os arch

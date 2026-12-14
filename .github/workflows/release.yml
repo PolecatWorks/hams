@@ -2,23 +2,116 @@ name: Release SDK Artifacts
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional version label (defaults to Cargo package version)"
+        description: "Optional version label for dry-run packaging (defaults to v<workspace.package.version>)"
         required: false
         type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  check-release:
+    name: Check Workspace Version & Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      should_package: ${{ steps.check.outputs.should_package }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Evaluate workspace version against Git tags
+        id: check
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          WORKSPACE_VER="$(awk '
+            /^\[workspace\.package\]/ { in_sec = 1; next }
+            /^\[/ { in_sec = 0 }
+            in_sec && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+
+          if [[ -z "${WORKSPACE_VER}" ]]; then
+            echo "Failed to parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          EXPECTED_TAG="v${WORKSPACE_VER}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TARGET_TAG="${INPUT_VERSION:-${EXPECTED_TAG}}"
+            echo "Dry-run workflow_dispatch packaging for ${TARGET_TAG} (no tag/release publish)."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_package=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "Tag '${GITHUB_REF_NAME}' does not match Cargo.toml [workspace.package] version '${EXPECTED_TAG}'." >&2
+              exit 1
+            fi
+            echo "Verified manual release tag ${GITHUB_REF_NAME} matches workspace version ${WORKSPACE_VER}."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "should_package=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${EXPECTED_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${EXPECTED_TAG} already exists on origin; no new release required."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_package=false" >> "$GITHUB_OUTPUT"
+            echo "tag=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "New workspace version ${WORKSPACE_VER} merged to main; creating annotated tag ${EXPECTED_TAG}..."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${EXPECTED_TAG}" -m "Release ${EXPECTED_TAG}"
+          git push origin "refs/tags/${EXPECTED_TAG}"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "should_package=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
+
+  promote-container:
+    name: Promote Container Tags
+    needs: check-release
+    if: needs.check-release.outputs.should_release == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      promote_tag: ${{ needs.check-release.outputs.tag }}
+
   package:
     name: Package ${{ matrix.platform }}
+    needs: check-release
+    if: needs.check-release.outputs.should_package == 'true'
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -35,26 +128,22 @@ jobs:
       - name: Ensure pkg-config on macOS
         if: runner.os == 'macOS'
         run: command -v pkg-config >/dev/null 2>&1 || brew install pkg-config
-      - name: Determine release version
-        id: ver
-        shell: bash
-        run: |
-          if [[ -n "${{ inputs.version }}" ]]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
-            cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' hams/Cargo.toml | head -n1)"
-            echo "version=v${cargo_ver}" >> "$GITHUB_OUTPUT"
-          fi
       - name: Build, package, and smoke-test SDK tarball
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+          SHOULD_RELEASE: ${{ needs.check-release.outputs.should_release }}
         run: |
+          EXTRA_ARGS=()
+          if [[ "${SHOULD_RELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--check-version)
+          fi
           ./scripts/package-release.sh \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "${RELEASE_TAG}" \
             --platform "${{ matrix.platform }}" \
             --output-dir dist \
-            --verify
+            --verify \
+            "${EXTRA_ARGS[@]}"
       - name: Upload packaged release artifact
         uses: actions/upload-artifact@v6
         with:
@@ -65,8 +154,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-release, promote-container, package]
+    if: needs.check-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -86,11 +175,12 @@ jobs:
       - name: Upload tarballs and checksums to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" dist/* \
-              --title "${GITHUB_REF_NAME}" \
+            gh release create "${RELEASE_TAG}" dist/* \
+              --title "${RELEASE_TAG}" \
               --generate-notes
           fi

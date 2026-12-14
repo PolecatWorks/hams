@@ -1,9 +1,9 @@
 [package]
 name = "hams"
 # Health And Monitoring System
-version = "0.3.0"
-edition = "2024"
-authors = ["Ben Greene <BenJGreene@gmail.com>"]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
 
 [dependencies]
 async-trait = "~0.1"
