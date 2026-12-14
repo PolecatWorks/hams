@@ -1,275 +1,289 @@
 # HaMS: Health and Monitoring System
 
 [![Rust](https://github.com/PolecatWorks/hams/actions/workflows/rust.yml/badge.svg)](https://github.com/PolecatWorks/hams/actions/workflows/rust.yml)
+[![backend Docker](https://github.com/PolecatWorks/hams/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/PolecatWorks/hams/actions/workflows/docker-publish.yml)
+[![Release SDK Artifacts](https://github.com/PolecatWorks/hams/actions/workflows/release.yml/badge.svg)](https://github.com/PolecatWorks/hams/actions/workflows/release.yml)
 
-HaMS is a health and monitoring library written in Rust. It is designed to implement Kubernetes lifecycle interfaces (Liveness/Readiness probes) and expose metrics.
+**HaMS (Health and Monitoring System)** is a reusable native shared library (`libhams.so` / `libhams.dylib`) written in Rust that provides standardized Kubernetes operational capabilities—startup, liveness, and readiness health probes, graceful traffic-drain and signal handling, unified cross-FFI host logging, and Prometheus metrics exposition—through a stable C-ABI (`extern "C"`), paired with an ergonomic, 100% safe Rust wrapper (`hamsrs`).
 
-It is built as a shared object (`libhams.dylib` / `libhams.so`) so it can be utilized by multiple languages (C/C++, Python, Node.js, Java/Kotlin) via FFI.
+---
 
-## Project Structure
+## Repository Layout
 
-## Project Structure
+| Component | Description |
+| :--- | :--- |
+| [`hams/`](./hams) | Core library compiled as both `cdylib` (`libhams.so` / `libhams.dylib`) and `rlib`. Emits `hams.h` (`cbindgen`) and relocatable `hams.pc` (`pkg-config`) during build. |
+| [`hamsrs/`](./hamsrs) | Safe, RAII, `Send + Sync` Rust wrapper crate dynamically linked against `libhams` with zero raw pointers exposed in its public API. |
+| [`ffi-log2/`](./ffi-log2) | Cross-ABI logging bridge forwarding internal `libhams` `log` records into the host process's logger (`hams_logger_init`). Emits `ffi-log2.h`. |
+| [`sample-rust-shared/`](./sample-rust-shared) | Reference Rust microservice consuming `hamsrs` + `ffi-log2` with YAML configuration (`figment`) and `clap` CLI (`start`, `validate`, `test`). |
+| [`sample-rust-static/`](./sample-rust-static) | Reference Rust microservice consuming `hams` directly as an `rlib`. |
+| [`sample-c/`](./sample-c) | Reference C11 consumer compiling against `hams.pc` (`pkg-config`) and exercising probes, custom callbacks, FFI error diagnostics, and Prometheus exposition. |
+| [`sample-ts/`](./sample-ts) | Reference Node.js 22 / TypeScript 5 consumer binding `libhams` via `koffi`. |
+| [`sample-kotlin/`](./sample-kotlin) | Reference Kotlin 2 / JDK 21 consumer binding `libhams` via JNA. |
+| [`helm/hams-sample/`](./helm/hams-sample) | Reference Kubernetes Helm chart configuring `startupProbe`, `livenessProbe`, `readinessProbe`, `preStop` drain hook, and config-validation `initContainer`. |
+| [`spec/`](./spec) | Product Requirements ([`spec/prds/`](./spec/prds/README.md)), Architecture & ABI Contracts ([`spec/architecture/`](./spec/architecture/README.md)), and TDD Build Specs ([`spec/specs/`](./spec/specs/README.md)). |
+
+---
+
+## Architecture & Lifecycle
 
 ```mermaid
-graph TD
-    Client[External Client / Kubernetes]
+flowchart TD
+    K8s["Kubernetes Kubelet / Prometheus"]
 
-    subgraph Host_Process [Host Application Process]
-        HostApp[Host Application Code]
+    subgraph HostProcess["Host Application Process (Rust, C/C++, Node.js/TS, Kotlin/JVM, Python, Go)"]
+        HostApp["Host Application & Logger"]
 
-        subgraph HaMS_Lib [HaMS Library]
-            FFI[FFI Interface]
-            Core[Core Logic]
-            WebServer[Embedded HTTP Server]
-            Probes[Probe Registry]
+        subgraph LibHams["libhams (Isolated Background Tokio Runtime)"]
+            CABI["Stable C-ABI (hams.h + ffi-log2.h)"]
+            Lifecycle["3-State Lifecycle\nStopped -> Running -> Draining -> Stopped\n+ OS Signal Handlers (INT/TERM/QUIT/HUP)"]
+            Server["Embedded Axum 0.8 HTTP Server\n(/hams/*)"]
+            Registry["Tiered Probe Registry (alive / ready / startup)\nPer-Probe Timeouts + Single-Flight TTL Cache"]
+            Metrics["Prometheus 0.0.4 Merger\nBuilt-in hams_draining & hams_probe_*\n+ Optional Host Callback"]
         end
     end
 
-    HostApp -->|Init & Register| FFI
-    FFI --> Core
-    Core --> Probes
-    Core --> WebServer
+    HostApp -->|"FFI / hamsrs"| CABI
+    LibHams -.->|"Unified Logs (ffi-log2)"| HostApp
+    CABI --> Lifecycle & Registry & Metrics
+    Server --> Lifecycle & Registry & Metrics
 
-    Client -->|GET /alive| WebServer
-    Client -->|GET /metrics| WebServer
-
-    Probes -.->|Check Status| HostApp
+    K8s -->|"GET /hams/{startup,alive,ready}"| Server
+    K8s -->|"GET | POST /hams/shutdown (preStop)"| Server
+    K8s -->|"GET /hams/metrics"| Server
 ```
 
-## Lifecycle Sequence
+### Graceful Startup, Drain, and Shutdown Sequence
 
 ```mermaid
 sequenceDiagram
-    participant App as Host App
-    participant HaMS as HaMS Lib
-    participant Tasks as Startup/Shutdown Tasks
-    participant Web as Web Server
-    participant User as External Client
+    autonumber
+    participant Host as Host Application
+    participant HaMS as libhams Runtime
+    participant Tasks as Startup / Shutdown Tasks
+    participant HTTP as Axum Server (:8079)
+    participant K8s as Kubernetes / Prometheus
 
-    App->>HaMS: Init (hams_new)
-    App->>HaMS: Register Startup Tasks (hams_startup_task_insert)
-    App->>HaMS: Register Shutdown Tasks (hams_shutdown_task_insert)
-    App->>HaMS: Register Alive/Ready Probes
+    Host->>HaMS: hams_logger_init + hams_new
+    Host->>HaMS: Register probes (with optional timeout_ms & cache_ttl_ms), tasks, shutdown & metrics callbacks
+    Host->>HaMS: hams_start()
+    HaMS->>HTTP: Synchronous TcpListener::bind (fail-fast on bind error; queryable via hams_bound_port)
+    HaMS->>Tasks: Execute startup tasks with retries/timeouts
+    Tasks-->>HaMS: Startup tasks healthy -> state = Running
+    HaMS-->>Host: hams_start() returns Success
 
-    App->>HaMS: Start (hams_start)
-
-    rect rgb(200, 255, 200)
-    Note over HaMS, Tasks: Startup Phase
-    HaMS->>Tasks: Run Startup Tasks (Parallel)
-    Tasks-->>HaMS: Success
+    loop Normal Operation (Running)
+        K8s->>HTTP: GET /hams/startup, /hams/alive, /hams/ready
+        HTTP-->>K8s: 200 OK (or 503 Service Unavailable)
+        K8s->>HTTP: GET /hams/metrics
+        HTTP-->>K8s: Built-in hams_draining + hams_probe_* + host metrics
     end
 
-    HaMS->>Web: Start Listening (Spawn Web Server)
-
-    loop Service Active
-        User->>Web: GET /alive
-        Web-->>User: 200 OK (if healthy)
+    alt Graceful Traffic Drain (preStop /hams/shutdown, hams_drain, or OS Signal)
+        K8s->>HTTP: GET /hams/shutdown (Kubernetes preStop httpGet)
+        HTTP->>HaMS: Transition Running -> Draining & fire host shutdown callback (at-most-once)
+        K8s->>HTTP: GET /hams/ready
+        HTTP-->>K8s: 503 Service Unavailable (removes Pod from Service endpoints)
+        K8s->>HTTP: GET /hams/alive
+        HTTP-->>K8s: 200 OK (listener stays up so Kubelet does not kill Pod mid-drain)
     end
 
-    Note over App, Web: Service Running...
-
-    alt Shutdown Signal (SIGTERM/SIGINT) or Stop Call
-        App->>HaMS: Stop (hams_stop)
-
-        HaMS->>App: Trigger Shutdown Callback
-
-        rect rgb(255, 200, 200)
-        Note over HaMS, Tasks: Shutdown Phase
-        HaMS->>Tasks: Run Shutdown Tasks (Parallel)
-        Tasks-->>HaMS: Completed
-        end
-
-        HaMS->>Web: Stop Server
-    end
+    Host->>HaMS: hams_stop() (after business traffic finishes draining)
+    HaMS->>Tasks: Execute shutdown tasks
+    HaMS->>HTTP: Graceful server shutdown & join background thread -> state = Stopped
 ```
 
-This repository consists of several key components:
+---
 
--   **`hams`**: The core library. It implements the health checks (alive/ready), web server, and FFI interface.
--   **`hamsrs`**: A safe Rust wrapper around the `hams` FFI. Use this if you are integrating HaMS into a Rust application.
--   **`ffi-log2`**: A utility library that enables the shared object to log via the host application's logger, ensuring unified logging.
--   **`sample-rust-shared`**: An example Rust application demonstrating how to use `hamsrs` and `ffi-log2`.
+## Operational HTTP API
 
-## Usage (Rust)
+Default bind address: **`0.0.0.0:8079`** (configurable via `HamsConfig::address`; bind port `0` assigns an OS ephemeral port queryable via `hams_bound_port` / `Hams::bound_port()`).
 
-To run the Rust sample application, which demonstrates a fully integrated HaMS service:
+| Method & Path | Content-Type | `200 OK` Behavior | Failure / Degraded |
+| :--- | :--- | :--- | :--- |
+| `GET /hams/alive` | `application/json` | `{"name":"alive","valid":true}` (stays `200` during `Draining` while liveness probes pass) | `503 Service Unavailable` (`"valid":false`) |
+| `GET /hams/alive_verbose` | `application/json` | Includes per-probe `details` (`name`, `valid`, `duration_ms`, optional `error`, optional `cached`) | `503 Service Unavailable` with per-probe failure/timeout diagnostics |
+| `GET /hams/ready` | `application/json` | `{"name":"ready","valid":true}` (only when `Running` and all readiness probes pass) | `503 Service Unavailable` (including immediately when `Draining`) |
+| `GET /hams/ready_verbose` | `application/json` | Per-probe `details` array | `503 Service Unavailable` (includes `{"name":"draining","valid":false,"duration_ms":0.0,"error":"service is draining"}` when draining) |
+| `GET /hams/startup` | `application/json` | `{"name":"startup","valid":true}` | `503 Service Unavailable` |
+| `GET /hams/startup_verbose` | `application/json` | Per-probe `details` array | `503 Service Unavailable` with per-probe diagnostics |
+| `GET /hams/version` | `application/json` | `{"name":"<service>","version":"<ver>","hams_name":"hams","hams_version":"0.3.0"}` | `500 Internal Server Error` |
+| `GET /hams/metrics` | `text/plain; version=0.0.4` | Valid Prometheus 0.0.4 exposition combining built-in `hams_*` metrics with any registered host callback | `500 Internal Server Error` |
+| `GET` \| `POST /hams/shutdown` | `application/json` | Transitions into `Draining`, invokes host shutdown callback at most once, and returns version payload | `500 Internal Server Error` |
 
-```bash
-cargo watch -x "run -- --config sample-rust-shared/test_data/config.yaml start"
-```
+### Example Verbose Probe Payload (`GET /hams/ready_verbose`)
 
-This starts the service with a configuration file that sets the web server prefix to `api`.
-
-## API Reference
-
-The HaMS web server exposes a lightweight HTTP server to provide health checks, readiness probes, version information, and metrics.
-
-**Default Port**: `8080` (Configurable via `HamsConfig`)
-
-### Health & Readiness
-
-#### `GET /hams/alive`
-**Description**: Liveness probe. Checks if the service is running and all "alive" checks are passing.
-**Responses**:
-- `200 OK`: Service is healthy.
-- `503 Service Unavailable`: Service is unhealthy (one or more probes failed).
-
-**Response Body (JSON)**:
 ```json
 {
-  "name": "HamName",
-  "valid": true
-}
-```
-
-#### `GET /hams/ready`
-**Description**: Readiness probe. Checks if the service is ready to accept traffic and all "ready" checks are passing.
-**Responses**:
-- `200 OK`: Service is ready.
-- `503 Service Unavailable`: Service is not ready.
-
-**Response Body (JSON)**:
-```json
-{
-  "name": "HamName",
-  "valid": true
-}
-```
-
-#### `GET /hams/alive_verbose` / `GET /hams/ready_verbose`
-**Description**: Detailed version of the probes, listing the status of each individual check.
-**Responses**: `200` or `503`.
-
-**Response Body (JSON)**:
-```json
-{
-  "name": "HamName",
-  "valid": true,
+  "name": "ready",
+  "valid": false,
   "details": [
-    { "name": "database_connection", "valid": true },
-    { "name": "cache_warmup", "valid": false }
+    {
+      "name": "manual_gate",
+      "valid": true,
+      "duration_ms": 0.012
+    },
+    {
+      "name": "upstream_db",
+      "valid": false,
+      "duration_ms": 250.41,
+      "error": "probe timed out after 250ms",
+      "cached": true
+    }
   ]
 }
 ```
 
-### Lifecycle
+*(Note: `"error"` is omitted when a probe succeeds, and `"cached"` is omitted when TTL caching is disabled for that probe.)*
 
-#### `GET /hams/version`
-**Description**: Returns version information for the service and the HaMS library itself.
-**Responses**:
-- `200 OK`
+### Built-In Prometheus Metrics (`GET /hams/metrics`)
 
-**Response Body (JSON)**:
-```json
-{
-  "name": "Service Name",
-  "version": "1.0.0",
-  "hams_name": "HaMS",
-  "hams_version": "0.1.0"
+HaMS exports built-in operational metrics out of the box—even when no host metrics callback is registered:
+
+| Metric | Type | Labels | Description |
+| :--- | :--- | :--- | :--- |
+| `hams_draining` | `gauge` | *(none)* | `1` when the instance is in `Draining` state, `0` otherwise. |
+| `hams_probe_status` | `gauge` | `tier`, `probe` | Most recent evaluation status (`1` healthy, `0` unhealthy). |
+| `hams_probe_checks_total` | `counter` | `tier`, `probe`, `result` | Live probe evaluations partitioned by `result` (`pass`, `fail`, `error`, `timeout`). |
+| `hams_probe_cache_hits_total` | `counter` | `tier`, `probe` | Evaluations served from the single-flight TTL cache without hitting upstream dependencies. |
+| `hams_probe_duration_seconds` | `histogram` | `tier`, `probe`, `le` | Live evaluation latency histogram (`_bucket`, `_sum`, `_count`). |
+| `hams_probe_last_duration_seconds` | `gauge` | `tier`, `probe` | Duration in seconds of the most recent live probe check. |
+
+---
+
+## Probe Families & Resilience Options
+
+Every probe can be registered on `alive`, `ready`, or `startup` with optional **per-probe evaluation timeouts** and **single-flight TTL caching** (`ProbeOptions` in Rust, or `hams_{alive,ready,startup}_insert_with_options(..., timeout_ms, cache_ttl_ms)` in C):
+
+- **`Manual` (`ProbeManual`)**: Lock-free `AtomicBool` gate toggled directly by application code (`enable`, `disable`, `toggle`).
+- **`Kick` (`ProbeKick`)**: Monotonic millisecond watchdog timer (`margin_ms`); reports unhealthy if not kicked within its deadline window.
+- **`Http` (`ProbeHttp`)**: Native async HTTP probe over a shared connection-pooling client verifying expected HTTP status codes.
+- **`Dns` (`ProbeDns`)**: Native async DNS hostname resolution check.
+- **`Tcp` (`ProbeTcp`)**: Native async TCP socket connect check with timeout.
+- **`Custom` (`ProbeCustom`)**: Arbitrary host callback (`ProbeCustom::new("name", || -> bool)` in Rust or `probe_custom_new(name, check_cb, free_state_cb, state)` in C/TS/Kotlin) isolated on a blocking worker thread with panic containment and `Arc`-counted state teardown.
+
+---
+
+## Consuming HaMS
+
+### 1. Safe Rust Wrapper (`hamsrs`)
+
+```rust
+use std::time::Duration;
+use hamsrs::hams::config::HamsConfig;
+use hamsrs::probes::ProbeCustom;
+use hamsrs::{Hams, ProbeManual, ProbeOptions};
+use tokio_util::sync::CancellationToken;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Forward internal libhams logs to the host logger (call once at startup)
+    let _ = hamsrs::hams_logger_init(ffi_log2::log_param());
+
+    // 2. Configure and instantiate HaMS
+    let ct = CancellationToken::new();
+    let config = HamsConfig::default(); // binds 0.0.0.0:8079 by default
+    let mut hams = Hams::new(ct.clone(), &config)?;
+
+    // 3. Register probes (with optional per-probe timeout and single-flight TTL cache)
+    let gate = ProbeManual::new("app_gate", true)?;
+    let custom = ProbeCustom::new("cache_warm", || true)?;
+
+    hams.alive_insert(gate.clone())?;
+    hams.ready_insert_with_options(
+        custom,
+        ProbeOptions {
+            timeout: Some(Duration::from_millis(500)),
+            cache_ttl: Some(Duration::from_secs(2)),
+        },
+    )?;
+
+    // 4. Optional safe closure for application Prometheus metrics (merged into /hams/metrics)
+    hams.register_prometheus(|| {
+        "# TYPE app_requests_total counter\napp_requests_total 42\n".to_string()
+    })?;
+
+    // 5. Start embedded operational HTTP server (verifies TCP bind synchronously)
+    hams.start()?;
+    println!("HaMS listening on port {}", hams.bound_port());
+
+    // ... run application until ct.cancelled() ...
+
+    hams.stop()?;
+    Ok(())
 }
 ```
 
-#### `POST /hams/shutdown`
-**Description**: Triggers the registered shutdown callback in the host application. Used for graceful shutdown requests.
-**Responses**:
-- `200 OK`: Shutdown signal received.
-- `500 Internal Server Error`: Failed to trigger shutdown.
+### 2. Multi-Stage Container Images (GHCR)
 
-### Metrics
+Multi-architecture (`linux/amd64`, `linux/arm64`) `FROM scratch` SDK images are published to `ghcr.io/polecatworks/hams`:
 
-#### `GET /hams/metrics`
-**Description**: Exposes metrics in Prometheus text format (or any format supported by the registered callback).
-**Responses**:
-- `200 OK`: Metrics retrieved successfully.
-- `500 Internal Server Error`: Accessing metrics failed (e.g., locking issue, callback implementation error).
-
-**Response Format**: `text/plain`
-
-## Error Handling
-
-The API returns appropriate HTTP status codes for various failure conditions:
-
-| Status Code | Reason | Description |
-| :--- | :--- | :--- |
-| `409 Conflict` | Already Running | The service or a component is already active. |
-| `503 Service Unavailable` | Cancelled | The operation was cancelled. |
-| `406 Not Acceptable` | Probe Not Good | The requested probe name is invalid. |
-| `500 Internal Server Error` | Callback Error | The external callback (FFI) failed. |
-| `500 Internal Server Error` | Join Error | Failed to join an internal thread. |
-| `500 Internal Server Error` | FFI Error | A low-level FFI error occurred (e.g., null pointer, buffer size). |
-
-## Integration Details
-
-### `hamsrs` (Rust Integration)
-
-`hamsrs` provides a high-level, safe Rust API.
-
-```rust
-use hamsrs::{Hams, ProbeManual};
-use hamsrs::hams::config::HamsConfig;
-
-// Initialize logging (bridges hams internal logs to your app's logger)
-hamsrs::hams_logger_init(ffi_log2::log_param()).unwrap();
-
-// Create probes
-let manual_probe = ProbeManual::new("manual_check", true).unwrap();
-
-// Create and start HaMS
-let config = HamsConfig::default();
-let hams = Hams::new(cancellation_token, &config).unwrap();
-
-
-// Register probes
-hams.alive_insert(manual_probe.clone()).expect("Failed to insert probe");
-
-// Register Startup/Shutdown Tasks
-hams.startup_task_insert(
-    manual_probe.clone(),
-    3,    // retries
-    100,  // sleep_ms between retries
-    5000, // timeout_ms
-).expect("Failed to insert startup task");
-
-hams.shutdown_task_insert(
-    manual_probe.clone(),
-    3,
-    100,
-    1000,
-).expect("Failed to insert shutdown task");
-
-hams.start().unwrap();
+```dockerfile
+COPY --from=ghcr.io/polecatworks/hams:v0.3.0 /usr/local/lib/libhams.so /usr/local/lib/libhams.so
+# Optional for C/C++ builds inside containers:
+COPY --from=ghcr.io/polecatworks/hams:v0.3.0 /usr/local/include/ /usr/local/include/
+COPY --from=ghcr.io/polecatworks/hams:v0.3.0 /usr/local/lib/pkgconfig/hams.pc /usr/local/lib/pkgconfig/hams.pc
 ```
 
-### Manual Build / C-API Usage
+### 3. Relocatable C/C++ & Polyglot SDK Tarballs (`pkg-config`)
 
-If you are building the shared object directly for use in C/C++ or other languages without using Cargo's linking, you may need to adjust the `rpath` on macOS to ensure the library can be found relative to your binary.
-
-**macOS `rpath` Adjustment:**
+Each GitHub Release publishes relocatable archives (`hams-v<X.Y.Z>-{linux-x86_64,linux-aarch64,macos-aarch64}.tar.gz` + `SHA256SUMS.txt`) containing `include/{hams.h,ffi-log2.h}`, `lib/libhams.{so,dylib}`, and `lib/pkgconfig/hams.pc` (`prefix=${pcfiledir}/../..`):
 
 ```bash
-# Update the ID to include an rpath
-install_name_tool -id @rpath/../lib/libhams.dylib target/debug/libhams.dylib
+tar -xzf hams-v0.3.0-linux-x86_64.tar.gz -C /opt
+export PKG_CONFIG_PATH="/opt/hams-v0.3.0-linux-x86_64/lib/pkgconfig"
 
-# Verification
-otool -L target/debug/libhams.dylib
+cc -std=c11 -Wall -Wextra -Werror app.c $(pkg-config --cflags --libs hams) -o app
 ```
 
-**Check Link Dependencies:**
+See [`sample-c/hello.c`](./sample-c/hello.c), [`sample-ts/`](./sample-ts), and [`sample-kotlin/`](./sample-kotlin) for complete working C11, TypeScript (`koffi`), and Kotlin (JNA) integrations.
+
+---
+
+## Local Development & Verification
+
+Because `hamsrs` and the polyglot samples link dynamically against `libhams`, build `hams` and stage the shared library, headers, and `hams.pc` into `target/` first:
 
 ```bash
-otool -L <binary>
+# 1. Build libhams and stage SDK artifacts
+cargo build -p hams
+mkdir -p target/lib/pkgconfig target/include
+# Linux:
+cp target/debug/libhams.so target/lib/libhams.so
+# macOS:
+# install_name_tool -id @rpath/../lib/libhams.dylib target/debug/libhams.dylib
+# cp target/debug/libhams.dylib target/lib/libhams.dylib
+cp hams/target/hams.h ffi-log2/target/ffi-log2.h target/include/
+cp hams/target/hams.pc target/lib/pkgconfig/hams.pc
+
+# 2. Formatting, strict lints, docs, and workspace tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
+cargo test --workspace
+
+# 3. Package and smoke-test a local release tarball
+./scripts/package-release.sh --check-version --verify
 ```
 
-## Testing with Miri
+---
 
-To run tests with Miri (Undefined Behavior detector):
+## Versioning & Release Workflow
 
-```bash
-cargo watch -x 'miri test'
-```
+All five workspace crates share a single canonical version under `[workspace.package]` in root [`Cargo.toml`](./Cargo.toml), and multi-arch containers follow a **build-once, promote-by-tag** pipeline keyed by filtered Git tree hash (`:tree-<CONTENT_HASH>`):
 
-## Useful References
+1. Cut a Release PR bumping the workspace and Helm chart `appVersion`:
+   ```bash
+   ./scripts/bump-version.sh 0.4.0
+   git add Cargo.toml helm/hams-sample/Chart.yaml
+   git commit -m "chore(release): v0.4.0"
+   git push -u origin release/v0.4.0
+   gh pr create --base main --head release/v0.4.0 --title "chore(release): v0.4.0" --body "Release HaMS v0.4.0."
+   ```
+2. On the PR, CI runs all Rust/polyglot/Helm gates and builds `ghcr.io/polecatworks/hams:tree-<CONTENT_HASH>` once.
+3. Click **Rebase and merge**:
+   - `docker-publish.yml` promotes `:tree-<CONTENT_HASH>` to `:main`, `:latest`, and `:sha-<COMMIT>` in ~15 seconds with zero recompilation.
+   - `release.yml` detects the new workspace version, creates annotated Git tag `v0.4.0`, promotes `:tree-<CONTENT_HASH>` to `:v0.4.0` and `:v0.4` without rebuilding, packages and smoke-tests `linux-x86_64`, `linux-aarch64`, and `macos-aarch64` SDK tarballs, and publishes the GitHub Release with `SHA256SUMS.txt`.
 
-*   [Rust FFI Patterns](https://rust-unofficial.github.io/patterns/intro.html)
-*   [Understanding RPATH](https://itwenty.me/posts/01-understanding-rpath/)
-*   [Wrapping Unsafe C Libraries in Rust](https://medium.com/dwelo-r-d/wrapping-unsafe-c-libraries-in-rust-d75aeb283c65)
+For full architectural details and C-ABI memory-ownership rules, see:
+- [C-ABI, FFI Ownership, Logging & HTTP Endpoint Contract](./spec/architecture/c-abi-and-ffi-contract.md)
+- [Build System, CI/CD, Multi-Arch Container & Helm Packaging](./spec/architecture/ci-cd-and-packaging.md)

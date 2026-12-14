@@ -12,6 +12,11 @@ on:
         description: "Optional version label for dry-run packaging (defaults to v<workspace.package.version>)"
         required: false
         type: string
+      publish:
+        description: "Publish container promotion and GitHub Release for existing tag matching Cargo.toml"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,7 +39,9 @@ jobs:
       - name: Evaluate workspace version against Git tags
         id: check
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           WORKSPACE_VER="$(awk '
             /^\[workspace\.package\]/ { in_sec = 1; next }
@@ -56,6 +63,21 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TARGET_TAG="${INPUT_VERSION:-${EXPECTED_TAG}}"
+            if [[ "${INPUT_PUBLISH}" == "true" ]]; then
+              if [[ "${TARGET_TAG}" != "${EXPECTED_TAG}" ]]; then
+                echo "Requested publish tag '${TARGET_TAG}' does not match Cargo.toml [workspace.package] version '${EXPECTED_TAG}'." >&2
+                exit 1
+              fi
+              if ! git ls-remote --exit-code --tags origin "refs/tags/${TARGET_TAG}" >/dev/null 2>&1; then
+                echo "Tag ${TARGET_TAG} does not exist on origin; cannot publish via workflow_dispatch." >&2
+                exit 1
+              fi
+              echo "Publishing existing release tag ${TARGET_TAG} via workflow_dispatch."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              echo "should_package=true" >> "$GITHUB_OUTPUT"
+              echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "Dry-run workflow_dispatch packaging for ${TARGET_TAG} (no tag/release publish)."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "should_package=true" >> "$GITHUB_OUTPUT"
@@ -76,9 +98,17 @@ jobs:
           fi
 
           if git ls-remote --exit-code --tags origin "refs/tags/${EXPECTED_TAG}" >/dev/null 2>&1; then
-            echo "Tag ${EXPECTED_TAG} already exists on origin; no new release required."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "should_package=false" >> "$GITHUB_OUTPUT"
+            IS_DRAFT="$(gh release view "${EXPECTED_TAG}" -R "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft' 2>/dev/null || echo "missing")"
+            if [[ "${IS_DRAFT}" == "false" ]]; then
+              echo "Tag ${EXPECTED_TAG} and published GitHub Release already exist; no new release required."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "should_package=false" >> "$GITHUB_OUTPUT"
+              echo "tag=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Tag ${EXPECTED_TAG} exists on origin without a published GitHub Release (state=${IS_DRAFT}); completing release publication..."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "should_package=true" >> "$GITHUB_OUTPUT"
             echo "tag=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -125,6 +155,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-release.outputs.should_release == 'true' && format('refs/tags/{0}', needs.check-release.outputs.tag) || '' }}
       - name: Ensure pkg-config on macOS
         if: runner.os == 'macOS'
         run: command -v pkg-config >/dev/null 2>&1 || brew install pkg-config
@@ -177,10 +209,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
         run: |
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber -R "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" --draft=false -R "${GITHUB_REPOSITORY}"
           else
             gh release create "${RELEASE_TAG}" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --verify-tag \
               --title "${RELEASE_TAG}" \
               --generate-notes
           fi
